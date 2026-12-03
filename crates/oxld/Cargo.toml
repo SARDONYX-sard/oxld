@@ -1,0 +1,21 @@
+[package]
+name = "oxld"
+description = "A link.exe-compatible PE/COFF linker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+categories.workspace = true
+keywords.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "oxld"
+path = "src/main.rs"
+
+[dependencies]
+oxld_coff = { workspace = true }
+memmap2 = { workspace = true }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }

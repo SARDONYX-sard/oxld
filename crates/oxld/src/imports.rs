@@ -1,0 +1,239 @@
+//! Import tables (`.idata`) and import thunks.
+//!
+//! # How calling a DLL function works
+//!
+//! Source: `ExitProcess(0);` with `ExitProcess` declared `__declspec(dllimport)`
+//! (as `windows.h` does) compiles to an *indirect* call through a pointer:
+//!
+//! ```text
+//! call qword ptr [__imp_ExitProcess]     ; FF 15 <rel32 to __imp_ExitProcess>
+//! ```
+//!
+//! `__imp_ExitProcess` is an 8-byte slot in the **Import Address Table (IAT)**.
+//! When Windows loads the EXE, it reads the **import directory**, loads
+//! `KERNEL32.dll`, looks up `ExitProcess` by name and writes its real address
+//! into that slot. So the linker must build these tables:
+//!
+//! ```text
+//! Import Directory Table (one 20-byte entry per DLL, zero entry terminates)
+//!   { OriginalFirstThunk = RVA of ILT, TimeDateStamp = 0, ForwarderChain = 0,
+//!     Name = RVA of "KERNEL32.dll", FirstThunk = RVA of IAT }
+//! Import Lookup Table (ILT, per DLL, zero-terminated, 8 bytes per entry on x64)
+//!   entry = RVA of a Hint/Name entry, or (1 << 63) | ordinal
+//! Import Address Table (IAT, same shape as the ILT; the loader overwrites it)
+//! Hint/Name Table
+//!   { u16 hint; "ExitProcess\0"; padding to even size }
+//! DLL names
+//!   "KERNEL32.dll\0"
+//! ```
+//!
+//! If the caller was *not* compiled with `dllimport`, it emits a direct
+//! `call ExitProcess` (E8 rel32). For that case the linker synthesizes a tiny
+//! **thunk** named `ExitProcess`: `jmp qword ptr [rip + __imp_ExitProcess]`.
+//!
+//! Layout design follows LLVM lld (`lld/COFF/DLL.cpp`).
+//! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! (Design reference only; no code copied.)
+
+use oxld_coff::bytes::{put_u32, put_u64};
+
+use crate::resolve::Linker;
+use crate::symtab::{ImportId, NONE, SymKind};
+
+/// Size of one IAT/ILT entry on 64-bit targets.
+const PTR: u32 = 8;
+/// Size of one Import Directory Table entry.
+const IDT_ENTRY: u32 = 20;
+/// Size of one x64 thunk: `FF 25 <rel32>` (6 bytes) padded to 8 with `int3`.
+pub const THUNK_SIZE: u32 = 8;
+
+/// Imports grouped by DLL plus all offsets *within the `.idata` chunk*.
+#[derive(Debug, Default)]
+pub struct ImportTables {
+    pub dlls: Vec<DllImports>,
+    /// Total size of the `.idata` chunk.
+    pub size: u32,
+    /// Offset/size of the whole IAT (all DLLs; for the IAT data directory).
+    pub iat_off: u32,
+    pub iat_size: u32,
+    /// Offset/size of the Import Directory Table (for the IMPORT data directory).
+    pub idt_off: u32,
+    pub idt_size: u32,
+    /// Per import: offset of its IAT slot, or [`NONE`] if unused.
+    pub iat_slot: Vec<u32>,
+    /// Per import: offset of its thunk within the thunk chunk, or [`NONE`].
+    pub thunk_off: Vec<u32>,
+    /// Total size of the thunk chunk.
+    pub thunks_size: u32,
+}
+
+#[derive(Debug)]
+pub struct DllImports {
+    pub name: &'static str,
+    pub imports: Vec<ImportId>,
+    /// Offsets of this DLL's ILT, IAT and name string within the `.idata` chunk.
+    ilt_off: u32,
+    iat_off: u32,
+    name_off: u32,
+    /// Offset of each import's hint/name entry (parallel to `imports`), NONE for ordinals.
+    hint_name_off: Vec<u32>,
+}
+
+impl ImportTables {
+    /// Groups the *used* imports by DLL and computes the table layout.
+    ///
+    /// `referenced[sym]` says whether a symbol is the target of some relocation.
+    pub fn build(lk: &Linker, referenced: &[bool]) -> Self {
+        let n = lk.imports.len();
+        let mut t = Self { iat_slot: vec![NONE; n], thunk_off: vec![NONE; n], ..Self::default() };
+
+        // Which imports are used, and does each need a thunk?
+        let is_ref = |id: u32| referenced.get(id as usize).copied().unwrap_or(false);
+        for (i, imp) in lk.imports.iter().enumerate() {
+            let i = i as ImportId;
+            // The symbol table may have been resolved to something else (e.g. a
+            // later object defined the same name); only count it if it still
+            // points at this import.
+            let imp_used = is_ref(imp.imp_sym) && lk.symtab.get(imp.imp_sym).kind == SymKind::Import(i);
+            let thunk_used = imp.thunk_sym.is_some_and(|s| is_ref(s) && lk.symtab.get(s).kind == SymKind::Thunk(i));
+            if !imp_used && !thunk_used {
+                continue;
+            }
+            if thunk_used {
+                t.thunk_off[i as usize] = t.thunks_size;
+                // Cannot overflow in practice: 2^29 thunks would be needed;
+                // `saturating_add` keeps a hypothetical overflow from wrapping to a small offset.
+                t.thunks_size = t.thunks_size.saturating_add(THUNK_SIZE);
+            }
+            // Group by DLL name, case-insensitively (`kernel32.dll` == `KERNEL32.dll`).
+            match t.dlls.iter_mut().find(|d| d.name.eq_ignore_ascii_case(imp.dll)) {
+                Some(d) => d.imports.push(i),
+                None => t.dlls.push(DllImports {
+                    name: imp.dll,
+                    imports: vec![i],
+                    ilt_off: 0,
+                    iat_off: 0,
+                    name_off: 0,
+                    hint_name_off: Vec::new(),
+                }),
+            }
+        }
+        if t.dlls.is_empty() {
+            return t;
+        }
+
+        // Layout (all offsets relative to the chunk start). The IAT comes
+        // first, like link.exe, so it starts the `.rdata` section.
+        //
+        // Sizes are bounded by the number of imports (< 2^32 / 8 in any real
+        // program), so plain `u32` arithmetic is safe; `saturating_*` is used
+        // so that a pathological input produces a too-large size that fails a
+        // later bound check instead of wrapping to a small, overlapping layout.
+        let mut off = 0u32;
+        let entries = |d: &DllImports| (d.imports.len() as u32).saturating_add(1); // + null terminator
+        t.iat_off = off;
+        for d in &mut t.dlls {
+            d.iat_off = off;
+            off = off.saturating_add(entries(d).saturating_mul(PTR));
+        }
+        t.iat_size = off.saturating_sub(t.iat_off);
+
+        t.idt_off = off;
+        t.idt_size = (t.dlls.len() as u32).saturating_add(1).saturating_mul(IDT_ENTRY);
+        off = off.saturating_add(t.idt_size);
+
+        for d in &mut t.dlls {
+            d.ilt_off = off;
+            off = off.saturating_add(entries(d).saturating_mul(PTR));
+        }
+
+        // Hint/Name entries: u16 hint + name + NUL, padded to an even size.
+        for d in &mut t.dlls {
+            for &i in &d.imports {
+                match lk.imports[i as usize].name {
+                    Some(name) => {
+                        d.hint_name_off.push(off);
+                        let len = 2u32.saturating_add(name.len() as u32).saturating_add(1);
+                        off = off.saturating_add(len.saturating_add(len & 1));
+                    }
+                    None => d.hint_name_off.push(NONE),
+                }
+            }
+        }
+        for d in &mut t.dlls {
+            d.name_off = off;
+            off = off.saturating_add(d.name.len() as u32).saturating_add(1);
+        }
+        t.size = off;
+
+        // IAT slot offsets per import.
+        for d in &t.dlls {
+            for (k, &i) in d.imports.iter().enumerate() {
+                // `k < imports.len()`, and the IAT layout above fit in u32, so no overflow.
+                t.iat_slot[i as usize] = d.iat_off.wrapping_add((k as u32).wrapping_mul(PTR));
+            }
+        }
+        t
+    }
+
+    /// Fills the `.idata` chunk. `buf` is exactly [`Self::size`] bytes; `rva` is its RVA.
+    pub fn write_idata(&self, lk: &Linker, buf: &mut [u8], rva: u32) {
+        // RVAs: `rva + off` where both are < SizeOfImage (u32), checked at layout time.
+        let at = |off: u32| rva.wrapping_add(off);
+        for (k, d) in self.dlls.iter().enumerate() {
+            // Import Directory Table entry.
+            // Offsets were laid out by `build` to fit in `size`, so `wrapping_*` never wraps.
+            // Field offsets are then constants inside a 20-byte sub-slice (no arithmetic).
+            let e = self.idt_off.wrapping_add((k as u32).wrapping_mul(IDT_ENTRY)) as usize;
+            let ent = &mut buf[e..][..IDT_ENTRY as usize];
+            put_u32(ent, 0, at(d.ilt_off)); // OriginalFirstThunk
+            put_u32(ent, 4, 0); // TimeDateStamp (0 = not bound)
+            put_u32(ent, 8, 0); // ForwarderChain
+            put_u32(ent, 12, at(d.name_off)); // Name
+            put_u32(ent, 16, at(d.iat_off)); // FirstThunk
+
+            for (j, &i) in d.imports.iter().enumerate() {
+                let imp = &lk.imports[i as usize];
+                let entry: u64 = match d.hint_name_off[j] {
+                    NONE => (1u64 << 63) | imp.ordinal_or_hint as u64, // import by ordinal
+                    hn => {
+                        let name = imp.name.unwrap_or_default().as_bytes();
+                        let (hint, rest) = buf[hn as usize..].split_at_mut(2);
+                        hint.copy_from_slice(&imp.ordinal_or_hint.to_le_bytes());
+                        rest[..name.len()].copy_from_slice(name);
+                        at(hn) as u64
+                    }
+                };
+                // Before loading, the IAT holds the same values as the ILT.
+                let slot = (j as u32).wrapping_mul(PTR);
+                put_u64(buf, d.ilt_off.wrapping_add(slot) as usize, entry);
+                put_u64(buf, d.iat_off.wrapping_add(slot) as usize, entry);
+            }
+            let n = d.name_off as usize;
+            buf[n..][..d.name.len()].copy_from_slice(d.name.as_bytes());
+        }
+    }
+
+    /// Fills the thunk chunk (`buf` = [`Self::thunks_size`] bytes at `thunks_rva`).
+    ///
+    /// Each thunk: `FF 25 <disp32>` = `jmp qword ptr [rip + disp32]`, where
+    /// `disp32 = IAT slot RVA - (thunk RVA + 6)` (RIP points past the 6-byte instruction).
+    pub fn write_thunks(&self, buf: &mut [u8], thunks_rva: u32, idata_rva: u32) {
+        buf.fill(0xcc); // int3 padding
+        for (i, &off) in self.thunk_off.iter().enumerate() {
+            if off == NONE {
+                continue;
+            }
+            let slot_rva = idata_rva.wrapping_add(self.iat_slot[i]);
+            let next_ip = thunks_rva.wrapping_add(off).wrapping_add(6);
+            // wrapping: the displacement is a two's-complement 32-bit value; the
+            // whole image is < 4 GiB so it always fits (i32 range is checked by
+            // the image size limit).
+            let disp = slot_rva.wrapping_sub(next_ip);
+            let t = &mut buf[off as usize..][..6];
+            t[0] = 0xff;
+            t[1] = 0x25;
+            put_u32(t, 2, disp);
+        }
+    }
+}

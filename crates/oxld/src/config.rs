@@ -1,0 +1,529 @@
+//! link.exe options.
+//!
+//! link.exe options are case-insensitive, start with `/` or `-`, and take a value
+//! after `:`. Anything else is an input file.
+//!
+//! e.g. `link /nologo -out:hello.exe hello.obj kernel32.lib /SUBSYSTEM:CONSOLE`
+//!
+//! Unknown options produce warning LNK4044 and are ignored, exactly like link.exe,
+//! so that existing build scripts keep working while oxld grows.
+//!
+//! Reference for the option list: <https://learn.microsoft.com/cpp/build/reference/linker-options>
+
+use std::path::PathBuf;
+
+use oxld_coff::consts::{Machine, Subsystem};
+
+use crate::bail;
+use crate::error::{Result, warn};
+
+/// Every option oxld understands, after parsing.
+///
+/// Each field documents:
+/// - **Meaning**: what the option says.
+/// - **Action**: what the linker must do because of it (effect on the output file).
+/// - **Range**: accepted values and the default.
+#[derive(Debug)]
+pub struct Config {
+    /// Input files (positional arguments) in command-line order.
+    ///
+    /// - Meaning: files to link. Kind is decided by *content*, not extension:
+    ///   `!<arch>\n` => library (`.lib`), import-object signature => single import,
+    ///   otherwise a COFF object (`.obj`).
+    /// - Action: every object is always linked in; library members only when needed.
+    ///   An argument without extension gets `.obj` appended (link.exe rule).
+    /// - Range: any number >= 1 (0 => LNK1561 "no input files").
+    /// - e.g. `hello.obj util.obj kernel32.lib`.
+    pub inputs: Vec<PathBuf>,
+
+    /// `/OUT:filename`
+    ///
+    /// - Meaning: path of the image to write.
+    /// - Action: create/overwrite this file.
+    /// - Range: any path. Default: first input's file stem + `.exe` (or `.dll` with `/DLL`).
+    /// - e.g. `/OUT:bin\app.exe`; `link a.obj b.obj` => `a.exe`.
+    pub out: Option<PathBuf>,
+
+    /// `/ENTRY:symbol`
+    ///
+    /// - Meaning: the function Windows calls first when the process starts
+    ///   (or when a DLL is loaded/unloaded).
+    /// - Action: resolve `symbol` (it becomes a root, so its object is pulled in) and
+    ///   store its RVA in the optional header field `AddressOfEntryPoint`.
+    /// - Range: any symbol name. Default inferred from the subsystem, see
+    ///   `Linker::infer_entry_and_subsystem`.
+    /// - e.g. `/ENTRY:mainCRTStartup` (the C runtime's startup, which calls `main`).
+    ///   With `/ENTRY:main` the CRT is never initialized, so `printf` may crash.
+    pub entry: Option<String>,
+
+    /// `/SUBSYSTEM:name[,major[.minor]]`
+    ///
+    /// - Meaning: which Windows environment runs the program.
+    ///   `CONSOLE` => the loader attaches/creates a console window;
+    ///   `WINDOWS` => GUI app, no console; `NATIVE` => drivers; `EFI_*` => UEFI.
+    /// - Action: written to the optional header field `Subsystem` (u16); also
+    ///   decides the default entry point.
+    /// - Range: CONSOLE, WINDOWS, NATIVE, POSIX, EFI_APPLICATION,
+    ///   EFI_BOOT_SERVICE_DRIVER, EFI_ROM, EFI_RUNTIME_DRIVER, WINDOWSCE,
+    ///   BOOT_APPLICATION. Default: CONSOLE if `main`/`wmain` is defined,
+    ///   WINDOWS if `WinMain`/`wWinMain` (or `/DLL`).
+    /// - e.g. `/SUBSYSTEM:CONSOLE`, `/SUBSYSTEM:WINDOWS,6.02`.
+    pub subsystem: Option<Subsystem>,
+
+    /// The optional `,major.minor` part of `/SUBSYSTEM`.
+    ///
+    /// - Meaning: the minimum Windows version the image requires.
+    /// - Action: written to `MajorSubsystemVersion`/`MinorSubsystemVersion` (u16 each).
+    ///   The loader refuses to run the image on older Windows.
+    /// - Range: each part 0..=65535. Default 6.00 (= Windows Vista) for x64.
+    /// - e.g. `,6.02` => (6, 2) = Windows 8; `,10.0` => Windows 10.
+    pub subsystem_version: Option<(u16, u16)>,
+
+    /// `/MACHINE:name`
+    ///
+    /// - Meaning: target CPU.
+    /// - Action: written to the COFF header `Machine`; every input must match
+    ///   (else LNK1112). Selects relocation semantics and 32/64-bit header format.
+    /// - Range: X64 (supported), X86, ARM64, ARM (not yet). Default: taken from the
+    ///   first object file.
+    /// - e.g. `/MACHINE:X64`.
+    pub machine: Option<Machine>,
+
+    /// `/DLL`
+    ///
+    /// - Meaning: produce a dynamic-link library instead of an executable.
+    /// - Action: sets `IMAGE_FILE_DLL`, default base 0x180000000, default entry
+    ///   `_DllMainCRTStartup`, and (once supported) emits an export table.
+    /// - Range: flag. Default off.
+    pub dll: bool,
+
+    /// `/BASE:address`
+    ///
+    /// - Meaning: preferred virtual address to load the image at.
+    /// - Action: written to `ImageBase`. All absolute addresses (e.g. a pointer in
+    ///   `.data`) are computed as if loaded there; if Windows loads it elsewhere
+    ///   (ASLR) it patches them using the base relocation table `.reloc`.
+    /// - Range: multiple of 64 KiB (0x10000). Default 0x1_4000_0000 (EXE) /
+    ///   0x1_8000_0000 (DLL) on x64.
+    /// - e.g. `/BASE:0x10000000`.
+    pub image_base: Option<u64>,
+
+    /// `/DYNAMICBASE[:NO]`
+    ///
+    /// - Meaning: opt in to ASLR (Address Space Layout Randomization): Windows
+    ///   loads the image at a random address to make exploits harder.
+    /// - Action: sets `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`; requires `.reloc`.
+    /// - Range: on/off. Default on (off with `/FIXED`).
+    pub dynamic_base: bool,
+
+    /// `/HIGHENTROPYVA[:NO]`
+    ///
+    /// - Meaning: ASLR may use the full 64-bit address space (more randomness).
+    /// - Action: sets `IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA` (only meaningful
+    ///   with `/DYNAMICBASE` and `/LARGEADDRESSAWARE`).
+    /// - Range: on/off. Default on for 64-bit images.
+    pub high_entropy_va: bool,
+
+    /// `/NXCOMPAT[:NO]`
+    ///
+    /// - Meaning: the program works with DEP (Data Execution Prevention):
+    ///   data pages are not executable.
+    /// - Action: sets `IMAGE_DLLCHARACTERISTICS_NX_COMPAT`.
+    /// - Range: on/off. Default on.
+    pub nx_compat: bool,
+
+    /// `/LARGEADDRESSAWARE[:NO]`
+    ///
+    /// - Meaning: the program can handle addresses >= 2 GiB.
+    /// - Action: sets `IMAGE_FILE_LARGE_ADDRESS_AWARE` in the COFF header.
+    /// - Range: on/off. Default (`None`) = on for 64-bit targets.
+    pub large_address_aware: Option<bool>,
+
+    /// `/FIXED[:NO]`
+    ///
+    /// - Meaning: the image can only be loaded at `ImageBase`.
+    /// - Action: no `.reloc` section, sets `IMAGE_FILE_RELOCS_STRIPPED`, disables
+    ///   `/DYNAMICBASE`. Smaller file, but loading fails if the address is taken.
+    /// - Range: on/off. Default off.
+    pub fixed: bool,
+
+    /// `/TSAWARE[:NO]`
+    ///
+    /// - Meaning: the app is aware of Terminal Server (Remote Desktop) sessions.
+    /// - Action: sets `IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE` (EXE only).
+    /// - Range: on/off. Default on for EXEs, ignored for DLLs.
+    pub ts_aware: bool,
+
+    /// `/STACK:reserve[,commit]`
+    ///
+    /// - Meaning: main thread stack size. *Reserve* = address space set aside;
+    ///   *commit* = memory actually backed at start.
+    /// - Action: written to `SizeOfStackReserve`/`SizeOfStackCommit` (u64 on x64).
+    /// - Range: bytes, decimal or `0x` hex; commit <= reserve.
+    ///   Default reserve 1 MiB (0x100000), commit 4 KiB (0x1000).
+    /// - e.g. `/STACK:0x800000` => 8 MiB stack (deep recursion).
+    pub stack: (u64, u64),
+
+    /// `/HEAP:reserve[,commit]`
+    ///
+    /// - Meaning/Action: like `/STACK` but for the default process heap
+    ///   (`SizeOfHeapReserve`/`SizeOfHeapCommit`).
+    /// - Range: same as `/STACK`. Default 1 MiB / 4 KiB.
+    pub heap: (u64, u64),
+
+    /// `/LIBPATH:dir` (repeatable)
+    ///
+    /// - Meaning: extra directories to search for libraries.
+    /// - Action: library lookup order = as given (current directory) =>
+    ///   each `/LIBPATH` in order => each directory in the `LIB` environment variable.
+    /// - Range: any directories. Default none.
+    /// - e.g. `/LIBPATH:C:\mylibs` then `foo.lib` finds `C:\mylibs\foo.lib`.
+    pub libpaths: Vec<PathBuf>,
+
+    /// `/DEFAULTLIB:lib` (repeatable)
+    ///
+    /// - Meaning: a library to search *after* the explicitly given inputs, only
+    ///   for still-undefined symbols. Usually comes from objects' `.drectve`
+    ///   (see [`Directives`]), e.g. `cl /MT` requests `LIBCMT`.
+    /// - Action: added once (duplicates ignored) unless excluded by `/NODEFAULTLIB`.
+    /// - Range: library name with or without `.lib`.
+    pub default_libs: Vec<String>,
+
+    /// `/NODEFAULTLIB` (no value)
+    ///
+    /// - Meaning: ignore *all* default libraries.
+    /// - Action: every `/DEFAULTLIB` (command line or `.drectve`) is skipped.
+    ///   Needed to build programs without the C runtime.
+    /// - Range: flag. Default off.
+    pub no_default_libs_all: bool,
+
+    /// `/NODEFAULTLIB:lib` (repeatable)
+    ///
+    /// - Meaning: ignore just this default library.
+    /// - Action: matching is by file name, case-insensitive, `.lib` optional
+    ///   (normalized with [`normalize_lib_name`]).
+    /// - e.g. `/NODEFAULTLIB:libcmt` to use `msvcrt.lib` instead.
+    pub no_default_libs: Vec<String>,
+
+    /// `/INCLUDE:symbol` (repeatable)
+    ///
+    /// - Meaning: treat `symbol` as referenced even if no code uses it.
+    /// - Action: the symbol becomes a root: its library member is loaded and it
+    ///   must be defined (else LNK2001).
+    /// - e.g. `/INCLUDE:_tls_used` forces the TLS directory to exist.
+    pub includes: Vec<String>,
+
+    /// `/ALTERNATENAME:from=to` (repeatable)
+    ///
+    /// - Meaning: "if nothing defines `from`, use `to` instead".
+    /// - Action: sets an alias on `from`, followed only if `from` stays undefined.
+    /// - e.g. the CRT uses `/ALTERNATENAME:__scrt_...=__scrt_..._default` hooks.
+    pub alternate_names: Vec<(String, String)>,
+
+    /// `/MERGE:from=to` (repeatable)
+    ///
+    /// - Meaning: put output section `from` into output section `to`.
+    /// - Action: applied after the `$` suffix is stripped; chains are followed.
+    ///   Built-in defaults (from link.exe/lld): `.idata`, `.didat`, `.edata`,
+    ///   `.xdata`, `.00cfg` => `.rdata`; `.bss` => `.data`.
+    /// - e.g. `/MERGE:.CRT=.rdata`.
+    pub merges: Vec<(String, String)>,
+
+    /// `/FORCE`
+    ///
+    /// - Meaning: write the image even if symbols are undefined or duplicated.
+    /// - Action: those errors become warnings (undefined references resolve to 0).
+    /// - Range: flag. Default off. Dangerous: the program may crash.
+    pub force: bool,
+
+    /// `/VERBOSE`: print which libraries are searched and which members are loaded.
+    pub verbose: bool,
+
+    /// `/TIME`: print how long each linker phase took (oxld-specific output format).
+    pub time: bool,
+
+    /// `/Brepro`
+    ///
+    /// - Meaning: make the output byte-for-byte reproducible.
+    /// - Action: `TimeDateStamp` = 0 instead of the current time.
+    pub brepro: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            inputs: Vec::new(),
+            out: None,
+            entry: None,
+            subsystem: None,
+            subsystem_version: None,
+            machine: None,
+            dll: false,
+            image_base: None,
+            dynamic_base: true,
+            high_entropy_va: true,
+            nx_compat: true,
+            large_address_aware: None,
+            fixed: false,
+            ts_aware: true,
+            stack: (0x10_0000, 0x1000),
+            heap: (0x10_0000, 0x1000),
+            libpaths: Vec::new(),
+            default_libs: Vec::new(),
+            no_default_libs_all: false,
+            no_default_libs: Vec::new(),
+            includes: Vec::new(),
+            alternate_names: Vec::new(),
+            merges: Vec::new(),
+            force: false,
+            verbose: false,
+            time: false,
+            brepro: false,
+        }
+    }
+}
+
+/// Splits `/name:value` into `("name" lowercased, Some("value"))`.
+///
+/// e.g. `-OUT:C:\x\a.exe` => `("out", Some("C:\x\a.exe"))` (split at the *first* colon only);
+/// `/nologo` => `("nologo", None)`. Returns `None` if `arg` is not an option.
+pub fn split_option(arg: &str) -> Option<(String, Option<&str>)> {
+    let body = arg.strip_prefix(['/', '-'])?;
+    if body.is_empty() {
+        return None;
+    }
+    Some(match body.split_once(':') {
+        Some((name, value)) => (name.to_ascii_lowercase(), Some(value)),
+        None => (body.to_ascii_lowercase(), None),
+    })
+}
+
+/// Normalizes a library name for comparisons: lowercase, file name only, `.lib` appended.
+///
+/// e.g. `"LIBCMT"`, `"libcmt.lib"`, `"C:\\x\\LibCmt.Lib"` => `"libcmt.lib"`.
+pub fn normalize_lib_name(name: &str) -> String {
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(name).to_ascii_lowercase();
+    if file.contains('.') { file } else { file + ".lib" }
+}
+
+/// Parses an integer in link.exe syntax: decimal or `0x` hex.
+///
+/// e.g. `"0x140000000"` => 0x140000000, `"1048576"` => 1048576.
+pub fn parse_int(s: &str) -> Option<u64> {
+    let s = s.trim();
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => s.parse().ok(),
+    }
+}
+
+/// Parses `reserve[,commit]`.
+fn parse_size_pair(opt: &str, v: &str, default_commit: u64) -> Result<(u64, u64)> {
+    let mut it = v.split(',');
+    let reserve = it.next().and_then(parse_int);
+    let commit = it.next().map(parse_int).unwrap_or(Some(default_commit));
+    match (reserve, commit) {
+        (Some(r), Some(c)) => Ok((r, c)),
+        _ => bail!("LINK", 1147, "invalid number specified with option '/{opt}:{v}'"),
+    }
+}
+
+/// Parses `/SUBSYSTEM:name[,major[.minor]]`.
+fn parse_subsystem(v: &str) -> Result<(Subsystem, Option<(u16, u16)>)> {
+    let (name, ver) = match v.split_once(',') {
+        Some((n, ver)) => (n, Some(ver)),
+        None => (v, None),
+    };
+    let sub = match name.to_ascii_lowercase().as_str() {
+        "console" => Subsystem::WindowsCui,
+        "windows" => Subsystem::WindowsGui,
+        "native" => Subsystem::Native,
+        "posix" => Subsystem::Posix,
+        "efi_application" => Subsystem::EfiApplication,
+        "efi_boot_service_driver" => Subsystem::EfiBootServiceDriver,
+        "efi_rom" => Subsystem::EfiRom,
+        "efi_runtime_driver" => Subsystem::EfiRuntimeDriver,
+        "windowsce" => Subsystem::WindowsCeGui,
+        "boot_application" => Subsystem::BootApplication,
+        _ => bail!("LINK", 1246, "'/SUBSYSTEM:{v}' not compatible with '/MACHINE:X64'"),
+    };
+    let ver = match ver {
+        None => None,
+        Some(ver) => {
+            let (maj, min) = ver.split_once('.').unwrap_or((ver, "0"));
+            match (maj.parse(), min.parse()) {
+                (Ok(a), Ok(b)) => Some((a, b)),
+                _ => bail!("LINK", 1147, "invalid subsystem version '{ver}'"),
+            }
+        }
+    };
+    Ok((sub, ver))
+}
+
+/// Parses `a=b` (used by `/ALTERNATENAME` and `/MERGE`).
+fn parse_pair(opt: &str, v: &str) -> Result<(String, String)> {
+    match v.split_once('=') {
+        Some((a, b)) if !a.is_empty() && !b.is_empty() => Ok((a.to_string(), b.to_string())),
+        _ => bail!("LINK", 1117, "syntax error in option '{opt}:{v}'"),
+    }
+}
+
+/// Parses a `[:NO]` suffix. e.g. `/DYNAMICBASE` => true, `/DYNAMICBASE:NO` => false.
+fn yes_no(v: Option<&str>) -> bool {
+    !v.is_some_and(|v| v.eq_ignore_ascii_case("no"))
+}
+
+impl Config {
+    /// Parses the fully expanded command line (see [`crate::cmdline::expand_args`]).
+    pub fn parse(args: &[String]) -> Result<Self> {
+        let mut c = Self::default();
+        for arg in args {
+            let Some((name, value)) = split_option(arg) else {
+                c.inputs.push(PathBuf::from(arg));
+                continue;
+            };
+            // Helper: the option requires a value.
+            let req = || -> Result<&str> {
+                match value {
+                    Some(v) if !v.is_empty() => Ok(v),
+                    _ => bail!("LINK", 1117, "syntax error in option '{name}'"),
+                }
+            };
+            match name.as_str() {
+                "out" => c.out = Some(PathBuf::from(req()?)),
+                "entry" => c.entry = Some(req()?.to_string()),
+                "subsystem" => {
+                    let (s, v) = parse_subsystem(req()?)?;
+                    c.subsystem = Some(s);
+                    c.subsystem_version = v.or(c.subsystem_version);
+                }
+                "machine" => {
+                    c.machine = Some(match req()?.to_ascii_lowercase().as_str() {
+                        "x64" | "amd64" => Machine::Amd64,
+                        "x86" | "i386" => Machine::I386,
+                        "arm64" => Machine::Arm64,
+                        "arm" => Machine::ArmNt,
+                        v => bail!("LINK", 1146, "invalid machine '{v}'"),
+                    })
+                }
+                "dll" => c.dll = true,
+                "base" => match parse_int(req()?) {
+                    Some(b) => c.image_base = Some(b),
+                    None => bail!("LINK", 1147, "invalid number specified with option '/BASE'"),
+                },
+                "dynamicbase" => c.dynamic_base = yes_no(value),
+                "highentropyva" => c.high_entropy_va = yes_no(value),
+                "nxcompat" => c.nx_compat = yes_no(value),
+                "largeaddressaware" => c.large_address_aware = Some(yes_no(value)),
+                "fixed" => c.fixed = yes_no(value),
+                "tsaware" => c.ts_aware = yes_no(value),
+                "stack" => c.stack = parse_size_pair("STACK", req()?, 0x1000)?,
+                "heap" => c.heap = parse_size_pair("HEAP", req()?, 0x1000)?,
+                "libpath" => c.libpaths.push(PathBuf::from(req()?)),
+                "defaultlib" => c.default_libs.push(req()?.to_string()),
+                "nodefaultlib" => match value {
+                    Some(v) => c.no_default_libs.push(normalize_lib_name(v)),
+                    None => c.no_default_libs_all = true,
+                },
+                "include" => c.includes.push(req()?.to_string()),
+                "alternatename" => c.alternate_names.push(parse_pair("/ALTERNATENAME", req()?)?),
+                "merge" => c.merges.push(parse_pair("/MERGE", req()?)?),
+                "force" => c.force = true,
+                "verbose" => c.verbose = true,
+                "time" | "time+" => c.time = true,
+                "brepro" => c.brepro = true,
+                // Accepted and intentionally ignored (no effect on a basic link yet).
+                "nologo" | "incremental" | "errorreport" | "manifest" | "manifestfile"
+                | "manifestuac" | "manifestdependency" | "manifestinput" | "allowisolation"
+                | "tlbid" | "pdb" | "pdbaltpath" | "opt" | "ltcg" | "debugtype" | "natvis"
+                | "release" | "map" | "mapinfo" | "ignore" | "guard" | "cetcompat"
+                | "functionpadmin" | "profile" | "nocoffgrpinfo" | "emittoolversioninfo"
+                | "dependentloadflag" | "osversion" | "version" | "wx" | "pdbcompress"
+                | "sourcelink" | "inferasanlibs" | "throwingnew" | "editandcontinue"
+                | "pdbstripped" => {}
+                "debug" => {
+                    if value.is_none_or(|v| !v.eq_ignore_ascii_case("none")) {
+                        warn("LINK", 4044, "/DEBUG is not supported yet; no PDB will be produced");
+                    }
+                }
+                _ => warn("LINK", 4044, format!("unrecognized option '{arg}'; ignored")),
+            }
+        }
+        Ok(c)
+    }
+
+    /// Whether `lib` (any spelling) was excluded with `/NODEFAULTLIB`.
+    pub fn is_default_lib_excluded(&self, lib: &str) -> bool {
+        self.no_default_libs_all || self.no_default_libs.contains(&normalize_lib_name(lib))
+    }
+}
+
+/// Effects of one object file's `.drectve` section.
+///
+/// Compilers embed linker options in objects. e.g. `cl /MT` puts
+/// `/DEFAULTLIB:"LIBCMT" /DEFAULTLIB:"OLDNAMES"` into every `.obj`, which is why
+/// you never have to type `libcmt.lib` yourself.
+#[derive(Debug, Default)]
+pub struct Directives {
+    pub default_libs: Vec<String>,
+    pub no_default_libs: Vec<String>,
+    pub includes: Vec<String>,
+    pub alternate_names: Vec<(String, String)>,
+    pub merges: Vec<(String, String)>,
+    /// `/FAILIFMISMATCH:key=value` — every object must agree on `value` for `key`.
+    /// e.g. `_MSC_VER=1900`, `RuntimeLibrary=MT_StaticRelease` (prevents mixing /MT and /MD objects).
+    pub fail_if_mismatch: Vec<(String, String)>,
+}
+
+impl Directives {
+    /// Parses the text of a `.drectve` section.
+    ///
+    /// e.g. `   /DEFAULTLIB:"LIBCMT" /DEFAULTLIB:"OLDNAMES" /FAILIFMISMATCH:"_MSC_VER=1900"`.
+    pub fn parse(origin: &str, text: &str) -> Result<Self> {
+        let mut d = Self::default();
+        for arg in crate::cmdline::tokenize(text) {
+            let Some((name, value)) = split_option(&arg) else {
+                warn(origin, 4229, format!("invalid directive '{arg}' encountered; ignored"));
+                continue;
+            };
+            let v = value.unwrap_or("");
+            match name.as_str() {
+                "defaultlib" => d.default_libs.push(v.to_string()),
+                "nodefaultlib" => d.no_default_libs.push(v.to_string()),
+                "include" => d.includes.push(v.to_string()),
+                "alternatename" => d.alternate_names.push(parse_pair("/ALTERNATENAME", v)?),
+                "merge" => d.merges.push(parse_pair("/MERGE", v)?),
+                "failifmismatch" => d.fail_if_mismatch.push(parse_pair("/FAILIFMISMATCH", v)?),
+                // TODO: /EXPORT (needs export table support), /SECTION, /GUARDSYM.
+                "export" | "section" | "guardsym" | "manifestdependency" | "editandcontinue"
+                | "throwingnew" | "disallowlib" | "entry" | "subsystem" | "stack" | "heap"
+                | "release" | "incremental" | "opt" | "ignore" | "cetcompat"
+                | "inferasanlibs" | "dependentloadflag" => {}
+                _ => warn(origin, 4229, format!("invalid directive '{arg}' encountered; ignored")),
+            }
+        }
+        Ok(d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options() {
+        assert_eq!(split_option("-OUT:C:\\a.exe"), Some(("out".into(), Some("C:\\a.exe"))));
+        assert_eq!(split_option("/NoLogo"), Some(("nologo".into(), None)));
+        assert_eq!(split_option("a.obj"), None);
+        assert_eq!(normalize_lib_name("LIBCMT"), "libcmt.lib");
+        assert_eq!(normalize_lib_name("C:\\x\\Kernel32.Lib"), "kernel32.lib");
+        assert_eq!(parse_int("0x140000000"), Some(0x1_4000_0000));
+    }
+
+    #[test]
+    fn directives() {
+        let d = Directives::parse("t.obj", r#"   /DEFAULTLIB:"LIBCMT" /FAILIFMISMATCH:"_MSC_VER=1900""#).unwrap();
+        assert_eq!(d.default_libs, ["LIBCMT"]);
+        assert_eq!(d.fail_if_mismatch, [("_MSC_VER".into(), "1900".into())]);
+    }
+}

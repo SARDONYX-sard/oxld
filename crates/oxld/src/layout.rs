@@ -1,0 +1,500 @@
+//! Turning input sections into output sections and assigning addresses.
+//!
+//! # From input sections to output sections
+//!
+//! Each object contributes many small sections; the image has a handful of big
+//! ones. Grouping rule (PE spec "Grouped Sections"):
+//!
+//! 1. Drop the `$` suffix: `.text$mn`, `.text$x` => `.text`; `.CRT$XCU` => `.CRT`.
+//! 2. Apply `/MERGE` rules: `.xdata` => `.rdata`, `.bss` => `.data`, ...
+//! 3. Inside one output section, order the pieces by their *full* name
+//!    (stable, so equal names keep command-line order).
+//!
+//! Rule 3 is how the C runtime builds tables of constructor pointers: it puts a
+//! start marker in `.CRT$XCA`, each global constructor pointer in `.CRT$XCU`,
+//! and an end marker in `.CRT$XCZ`; sorting places all `XCU` entries between the
+//! markers.
+//!
+//! # Addresses
+//!
+//! ```text
+//! file offset 0      [ headers ......... ] RVA 0
+//!             0x400  [ .text  raw data  ] RVA 0x1000   (sections start on 4 KiB pages in memory,
+//!             0x600  [ .rdata raw data  ] RVA 0x2000    512-byte "file alignment" on disk)
+//! ```
+//!
+//! *RVA* (relative virtual address) = offset from where the image is loaded.
+//! *VA* = `ImageBase + RVA`. *Raw data* is what is stored in the file;
+//! `.bss`-like data has a virtual size but no raw data (the loader zero-fills it).
+
+use oxld_coff::consts::{
+    IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
+    IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
+    IMAGE_SCN_OBJECT_ONLY_MASK,
+};
+use rustc_hash::FxHashMap;
+
+use crate::error::Result;
+use crate::imports::ImportTables;
+use crate::resolve::{Linker, ObjSym};
+use crate::symtab::{FileId, NONE, SymId, SymKind};
+use crate::{bail, err};
+
+/// Memory page size: sections start on a page boundary in memory (`SectionAlignment`).
+pub const SECTION_ALIGN: u32 = 0x1000;
+/// Sector size: section data starts on a 512-byte boundary in the file (`FileAlignment`).
+pub const FILE_ALIGN: u32 = 0x200;
+/// Largest image we allow. x64 code reaches other code/data with signed 32-bit
+/// PC-relative displacements (+-2 GiB), so a larger image could not be linked anyway.
+pub const MAX_IMAGE_SIZE: u64 = 0x8000_0000;
+
+/// Where a chunk's bytes come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkSource {
+    /// An input section: `files[file].sections[section]` (0-based index).
+    Section { file: FileId, section: u32 },
+    /// Zero-filled storage for a common symbol.
+    Common(SymId),
+    /// All import thunks.
+    Thunks,
+    /// All import tables (`.idata`).
+    ImportTables,
+}
+
+/// The unit of layout: a contiguous block placed in an output section.
+#[derive(Debug)]
+pub struct Chunk {
+    pub source: ChunkSource,
+    /// Name used for grouping/sorting, e.g. `.text$mn`.
+    pub name: &'static str,
+    pub size: u32,
+    /// Power of two, 1..=8192.
+    pub align: u32,
+    pub characteristics: u32,
+    /// Assigned RVA.
+    pub rva: u32,
+    /// Assigned file offset (meaningless for uninitialized chunks).
+    pub file_off: u32,
+}
+
+impl Chunk {
+    /// Uninitialized data (`.bss`): occupies memory but not file space.
+    pub fn is_uninit(&self) -> bool {
+        self.characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0
+            && self.characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA == 0
+    }
+}
+
+#[derive(Debug)]
+pub struct OutputSection {
+    /// e.g. `.text`. At most 8 bytes are written to the section header.
+    pub name: String,
+    /// Image section characteristics (object-only bits removed).
+    pub characteristics: u32,
+    pub chunks: Vec<u32>,
+    pub rva: u32,
+    /// Size in memory (`VirtualSize`).
+    pub virtual_size: u32,
+    pub file_off: u32,
+    /// Size in file (`SizeOfRawData`), a multiple of `FILE_ALIGN`.
+    pub raw_size: u32,
+    /// Generated contents for sections that are not made of chunks (`.reloc`).
+    pub synthetic_data: Option<Vec<u8>>,
+}
+
+/// Result of layout.
+pub struct Layout {
+    pub chunks: Vec<Chunk>,
+    pub sections: Vec<OutputSection>,
+    pub imports: ImportTables,
+    /// Chunk IDs of the import tables / thunks, or [`NONE`].
+    pub idata_chunk: u32,
+    pub thunks_chunk: u32,
+    /// Size of all headers, rounded to `FILE_ALIGN`.
+    pub headers_size: u32,
+    pub image_size: u32,
+    pub file_size: u32,
+    pub image_base: u64,
+}
+
+/// A resolved symbol address.
+#[derive(Debug, Clone, Copy)]
+pub enum Addr {
+    /// Relative to the image base; needs a base relocation if stored as a VA.
+    Rva(u32),
+    /// Absolute value, never relocated.
+    Abs(u64),
+    /// Undefined (already reported as an error, or tolerated with `/FORCE`).
+    Undefined,
+}
+
+// ---------------------------------------------------------------------------
+// Reference scan
+// ---------------------------------------------------------------------------
+
+/// Marks every global symbol referenced by a relocation in a live section, and
+/// reports undefined ones (LNK2019 / LNK2001).
+///
+/// Returns `referenced[sym_id]`.
+pub fn scan_references(lk: &mut Linker) -> Result<Vec<bool>> {
+    let mut referenced = vec![false; lk.symtab.syms.len()];
+    // First referencing file per undefined symbol, for the error message.
+    let mut undefined: FxHashMap<SymId, FileId> = FxHashMap::default();
+
+    for (fi, f) in lk.files.iter().enumerate() {
+        for (si, sec) in f.sections.iter().enumerate() {
+            if !sec.live {
+                continue;
+            }
+            let hdr = &f.obj.sections[si];
+            let relocs = f.obj.relocations(hdr).map_err(|e| err!(f.name, 1107, "invalid or corrupt file: {e}"))?;
+            for r in relocs {
+                let Some(ObjSym::Global(id)) = f.syms.get(r.symbol_index as usize).copied() else {
+                    continue;
+                };
+                let target = lk.symtab.resolve_alias(id);
+                referenced[id as usize] = true;
+                referenced[target as usize] = true;
+                if matches!(lk.symtab.get(target).kind, SymKind::Undefined | SymKind::Lazy { .. }) {
+                    undefined.entry(id).or_insert(fi as FileId);
+                }
+            }
+        }
+    }
+    for &id in &lk.roots {
+        let target = lk.symtab.resolve_alias(id);
+        referenced[id as usize] = true;
+        referenced[target as usize] = true;
+        if matches!(lk.symtab.get(target).kind, SymKind::Undefined | SymKind::Lazy { .. }) {
+            undefined.entry(id).or_insert(NONE);
+        }
+    }
+
+    if !undefined.is_empty() {
+        let mut list: Vec<_> = undefined.into_iter().collect();
+        list.sort_unstable();
+        for &(id, file) in &list {
+            let name = lk.symtab.get(id).name;
+            let e = if file == NONE {
+                err!("LINK", 2001, "unresolved external symbol {name}")
+            } else {
+                err!(lk.files[file as usize].name, 2019, "unresolved external symbol {name} referenced")
+            };
+            if lk.config.force {
+                crate::error::warn(&e.origin, 4006, &e.message);
+            } else {
+                eprintln!("{e}");
+            }
+        }
+        if !lk.config.force {
+            bail!("LINK", 1120, "{} unresolved externals", list.len());
+        }
+    }
+    Ok(referenced)
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+/// Output section name for an input section name: strip `$...`, then follow `/MERGE` rules.
+///
+/// e.g. `.xdata$x` => `.xdata` => (`.xdata=.rdata`) => `.rdata`.
+fn output_section_name<'a>(name: &'a str, merges: &'a [(String, String)]) -> &'a str {
+    let mut cur = name.split_once('$').map_or(name, |(base, _)| base);
+    // Bounded loop guards against cycles like `/MERGE:.a=.b /MERGE:.b=.a`.
+    for _ in 0..16 {
+        match merges.iter().find(|(from, _)| from == cur) {
+            Some((_, to)) if to != cur => cur = to,
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// Preferred position of well-known sections, mimicking link.exe's output order.
+/// Unknown sections go between `.pdata` and `.rsrc`, in first-seen order.
+fn section_rank(name: &str, characteristics: u32) -> u32 {
+    match name {
+        ".text" => 0,
+        ".rdata" => 1,
+        ".data" => 2,
+        ".pdata" => 3,
+        ".tls" => 5,
+        ".rsrc" => 6,
+        _ if characteristics & IMAGE_SCN_MEM_DISCARDABLE != 0 => 7,
+        _ => 4,
+    }
+}
+
+/// Image characteristics of an output section, from the OR of its chunks.
+fn output_characteristics(name: &str, or_of_chunks: u32) -> u32 {
+    let mut c = or_of_chunks & !IMAGE_SCN_OBJECT_ONLY_MASK;
+    // Initialized data wins over uninitialized when both were merged (e.g. `.data` + `.bss`).
+    if c & (IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_CNT_CODE) != 0 {
+        c &= !IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+    }
+    // link.exe treats `.CRT` as read-only data (lld/COFF/Writer.cpp does the same).
+    if name == ".CRT" {
+        c = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    }
+    if c & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE) == 0 {
+        c |= IMAGE_SCN_MEM_READ;
+    }
+    c
+}
+
+/// Rounds up to a power-of-two alignment, failing (instead of wrapping) on overflow.
+fn align_u32(v: u32, align: u32) -> Result<u32> {
+    match oxld_coff::bytes::align_to(v as u64, align as u64) {
+        Some(x) if x < MAX_IMAGE_SIZE => Ok(x as u32),
+        _ => bail!("LINK", 1248, "image size exceeds maximum allowable size ({MAX_IMAGE_SIZE:#x})"),
+    }
+}
+
+/// `a + b` for image offsets/RVAs; fails with LNK1248 instead of wrapping.
+fn add_u32(a: u32, b: u32) -> Result<u32> {
+    match a.checked_add(b) {
+        Some(x) if (x as u64) < MAX_IMAGE_SIZE => Ok(x),
+        _ => bail!("LINK", 1248, "image size exceeds maximum allowable size ({MAX_IMAGE_SIZE:#x})"),
+    }
+}
+
+/// Size of everything before the first section's data:
+/// DOS header + stub (0x80) + "PE\0\0" (4) + COFF header (20) + optional header (240)
+/// + 40 bytes per section header.
+pub fn headers_size(num_sections: u32) -> u32 {
+    // Small constants only (num_sections <= 96 by spec), cannot overflow.
+    let raw = 0x80u32
+        .wrapping_add(4)
+        .wrapping_add(20)
+        .wrapping_add(240)
+        .wrapping_add(num_sections.wrapping_mul(40));
+    // align: `raw` is tiny, so `checked`/`wrapping` distinctions do not matter here.
+    raw.wrapping_add(FILE_ALIGN - 1) & !(FILE_ALIGN - 1)
+}
+
+pub fn layout(lk: &mut Linker, referenced: &[bool]) -> Result<Layout> {
+    let imports = ImportTables::build(lk, referenced);
+    let mut chunks: Vec<Chunk> = Vec::new();
+
+    // 1. Collect chunks.
+    for (fi, f) in lk.files.iter_mut().enumerate() {
+        for (si, sec) in f.sections.iter_mut().enumerate() {
+            if !sec.live {
+                continue;
+            }
+            sec.chunk = chunks.len() as u32;
+            chunks.push(Chunk {
+                source: ChunkSource::Section { file: fi as FileId, section: si as u32 },
+                name: sec.name,
+                size: sec.size,
+                align: sec.align,
+                characteristics: sec.characteristics,
+                rva: 0,
+                file_off: 0,
+            });
+        }
+    }
+    for id in 0..lk.symtab.syms.len() as SymId {
+        let sym = lk.symtab.get(id);
+        if let SymKind::Common { size, .. } = sym.kind {
+            if !referenced[id as usize] {
+                continue;
+            }
+            // Common alignment: the size rounded up to a power of two, capped at 32
+            // (same heuristic as lld). `checked_next_power_of_two` returns `None`
+            // for sizes > 2^31; those are capped to 32 anyway.
+            let align = size.checked_next_power_of_two().unwrap_or(32).min(32);
+            lk.symtab.get_mut(id).chunk = chunks.len() as u32;
+            chunks.push(Chunk {
+                source: ChunkSource::Common(id),
+                name: ".bss",
+                size,
+                align,
+                characteristics: IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+                rva: 0,
+                file_off: 0,
+            });
+        }
+    }
+    let mut thunks_chunk = NONE;
+    if imports.thunks_size > 0 {
+        thunks_chunk = chunks.len() as u32;
+        chunks.push(Chunk {
+            source: ChunkSource::Thunks,
+            name: ".text$zz", // after compiler-generated code
+            size: imports.thunks_size,
+            align: 16,
+            characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            rva: 0,
+            file_off: 0,
+        });
+    }
+    let mut idata_chunk = NONE;
+    if imports.size > 0 {
+        idata_chunk = chunks.len() as u32;
+        chunks.push(Chunk {
+            source: ChunkSource::ImportTables,
+            name: ".idata",
+            size: imports.size,
+            align: 8,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            rva: 0,
+            file_off: 0,
+        });
+    }
+
+    // 2. Group chunks into output sections.
+    let mut merges = lk.merges.clone();
+    for (from, to) in [(".idata", ".rdata"), (".didat", ".rdata"), (".edata", ".rdata"), (".xdata", ".rdata"), (".00cfg", ".rdata"), (".bss", ".data")] {
+        if !merges.iter().any(|(f, _)| f == from) {
+            merges.push((from.into(), to.into()));
+        }
+    }
+    let mut sections: Vec<OutputSection> = Vec::new();
+    let mut index: FxHashMap<String, usize> = FxHashMap::default();
+    let mut or_chars: Vec<u32> = Vec::new();
+    for (ci, c) in chunks.iter().enumerate() {
+        let name = output_section_name(c.name, &merges);
+        let si = *index.entry(name.to_string()).or_insert_with(|| {
+            sections.push(OutputSection {
+                name: name.to_string(),
+                characteristics: 0,
+                chunks: Vec::new(),
+                rva: 0,
+                virtual_size: 0,
+                file_off: 0,
+                raw_size: 0,
+                synthetic_data: None,
+            });
+            or_chars.push(0);
+            sections.len() - 1
+        });
+        sections[si].chunks.push(ci as u32);
+        or_chars[si] |= c.characteristics;
+    }
+    for (s, &c) in sections.iter_mut().zip(&or_chars) {
+        s.characteristics = output_characteristics(&s.name, c);
+        // 3. Sort: initialized before uninitialized, then by full input section name.
+        s.chunks.sort_by_key(|&ci| {
+            let c = &chunks[ci as usize];
+            (c.is_uninit(), c.name)
+        });
+    }
+    // Drop empty sections, then order sections like link.exe.
+    sections.retain(|s| s.chunks.iter().any(|&ci| chunks[ci as usize].size > 0));
+    sections.sort_by_key(|s| section_rank(&s.name, s.characteristics)); // stable
+
+    // 3. Assign addresses. Reserve one extra header slot for `.reloc`.
+    // `saturating`: a section count near u32::MAX is impossible (each needs a
+    // distinct name), and saturating just yields a huge size that fails `align_u32`.
+    let headers_size = headers_size((sections.len() as u32).saturating_add(1));
+    let mut rva = align_u32(headers_size, SECTION_ALIGN)?;
+    let mut file_off = headers_size;
+    for s in &mut sections {
+        s.rva = rva;
+        s.file_off = file_off;
+        let mut off = 0u32;
+        let mut init_end = 0u32;
+        for &ci in &s.chunks {
+            let c = &mut chunks[ci as usize];
+            off = align_u32(off, c.align)?;
+            c.rva = add_u32(rva, off)?;
+            c.file_off = add_u32(file_off, off)?;
+            off = add_u32(off, c.size)?;
+            if !c.is_uninit() {
+                init_end = off;
+            }
+        }
+        s.virtual_size = off;
+        s.raw_size = align_u32(init_end, FILE_ALIGN)?;
+        if s.raw_size == 0 {
+            s.file_off = 0; // spec: PointerToRawData = 0 for sections without data
+        }
+        rva = align_u32(add_u32(rva, off)?, SECTION_ALIGN)?;
+        file_off = add_u32(file_off, s.raw_size)?;
+    }
+
+    let image_base = lk.config.image_base.unwrap_or(if lk.config.dll { 0x1_8000_0000 } else { 0x1_4000_0000 });
+    Ok(Layout {
+        chunks,
+        sections,
+        imports,
+        idata_chunk,
+        thunks_chunk,
+        headers_size,
+        image_size: rva,
+        file_size: file_off,
+        image_base,
+    })
+}
+
+impl Layout {
+    /// RVA where the next section would start (after the current last one).
+    fn next_rva(&self) -> u32 {
+        self.image_size
+    }
+
+    /// Resolves a global symbol to an address.
+    pub fn global_addr(&self, lk: &Linker, id: SymId) -> Addr {
+        let id = lk.symtab.resolve_alias(id);
+        let sym = lk.symtab.get(id);
+        match sym.kind {
+            SymKind::Defined { file, section, value, .. } => {
+                self.section_addr(lk, file, section, value)
+            }
+            SymKind::Absolute { value, .. } => Addr::Abs(value),
+            SymKind::Common { .. } if sym.chunk != NONE => Addr::Rva(self.chunks[sym.chunk as usize].rva),
+            SymKind::Import(i) if self.idata_chunk != NONE => {
+                let slot = self.imports.iat_slot[i as usize];
+                // Both terms are < image size (< 2 GiB), so the sum fits in u32.
+                Addr::Rva(self.chunks[self.idata_chunk as usize].rva.wrapping_add(slot))
+            }
+            SymKind::Thunk(i) if self.thunks_chunk != NONE => {
+                let off = self.imports.thunk_off[i as usize];
+                Addr::Rva(self.chunks[self.thunks_chunk as usize].rva.wrapping_add(off))
+            }
+            SymKind::ImageBase => Addr::Rva(0),
+            _ => Addr::Undefined,
+        }
+    }
+
+    /// Address of `value` bytes into 1-based `section` of `file`.
+    pub fn section_addr(&self, lk: &Linker, file: FileId, section: u32, value: u32) -> Addr {
+        // `checked_sub`: section numbers are 1-based; 0 would be invalid input.
+        let sec = section.checked_sub(1).and_then(|s| lk.files[file as usize].sections.get(s as usize));
+        match sec {
+            Some(s) if s.chunk != NONE => {
+                // wrapping: `value` is a file-derived offset, normally < section size.
+                // A corrupt value yields a bogus address but cannot cause UB; the
+                // displacement range checks in the writer catch most such cases.
+                Addr::Rva(self.chunks[s.chunk as usize].rva.wrapping_add(value))
+            }
+            _ => Addr::Undefined,
+        }
+    }
+
+    /// Appends the `.reloc` section (base relocations) if `blocks` is non-empty.
+    pub fn add_reloc_section(&mut self, data: Vec<u8>) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let size = u32::try_from(data.len()).map_err(|_| err!("LINK", 1248, ".reloc too large"))?;
+        let rva = self.next_rva();
+        let raw_size = align_u32(size, FILE_ALIGN)?;
+        self.sections.push(OutputSection {
+            name: ".reloc".into(),
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE,
+            chunks: Vec::new(),
+            rva,
+            virtual_size: size,
+            file_off: self.file_size,
+            raw_size,
+            synthetic_data: Some(data),
+        });
+        self.image_size = align_u32(add_u32(rva, size)?, SECTION_ALIGN)?;
+        self.file_size = add_u32(self.file_size, raw_size)?;
+        Ok(())
+    }
+}

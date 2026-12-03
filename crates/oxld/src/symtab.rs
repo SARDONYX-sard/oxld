@@ -1,0 +1,125 @@
+//! The global symbol table.
+//!
+//! # Symbol resolution in a nutshell
+//!
+//! Every *external* (non-`static`) name in every object file goes into one global
+//! table keyed by name. Each entry is in one of a few states, and seeing the
+//! same name again moves it between states:
+//!
+//! ```text
+//!   (absent) --reference--> Undefined --archive index has it--> member loaded --> Defined
+//!   (absent) --archive index--> Lazy --reference--> member loaded --> Defined
+//!   Defined + another Defined => LNK2005 "already defined" (unless both are COMDAT)
+//! ```
+//!
+//! e.g. linking `hello.obj kernel32.lib`:
+//! 1. `hello.obj` defines `mainCRTStartup` and references `__imp_ExitProcess` -> Undefined.
+//! 2. `kernel32.lib`'s index lists `__imp_ExitProcess` -> its member is loaded.
+//! 3. The member is an import object -> `__imp_ExitProcess` becomes an `Import`.
+//!
+//! Anything still `Undefined` and referenced at the end is LNK2019/LNK2001.
+
+use rustc_hash::FxHashMap;
+
+/// Index of an object file in `Linker::files`.
+pub type FileId = u32;
+/// Index of a symbol in [`SymbolTable::syms`].
+pub type SymId = u32;
+/// Index of an import in `Linker::imports`.
+pub type ImportId = u32;
+
+pub const NONE: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymKind {
+    /// Referenced but not (yet) defined.
+    Undefined,
+    /// Not referenced yet; `member` (header offset) of archive `archive` defines it.
+    Lazy { archive: u32, member: u32 },
+    /// Defined in section `section` (1-based) of object `file`, at offset `value`.
+    Defined { file: FileId, section: u32, value: u32, comdat: bool },
+    /// Absolute value; not relocated. e.g. linker-defined `__guard_flags` = 0.
+    Absolute { value: u64, linker_defined: bool },
+    /// A "common" symbol: tentative definition of zero-initialized data of `size` bytes.
+    /// e.g. old-style C `int buf[100];` at file scope in several objects.
+    /// The linker allocates one copy (the largest) in `.bss`.
+    Common { file: FileId, size: u32 },
+    /// `__imp_X`: the IAT slot (8-byte pointer) holding the address of an imported function/variable.
+    Import(ImportId),
+    /// `X` for an imported function: a 6-byte `jmp [__imp_X]` thunk in `.text`.
+    Thunk(ImportId),
+    /// `__ImageBase`: the address of the image's own DOS header (RVA 0).
+    ImageBase,
+}
+
+#[derive(Debug, Clone)]
+pub struct Symbol {
+    pub name: &'static str,
+    pub kind: SymKind,
+    /// Fallback if the symbol stays undefined: set by weak externals and `/ALTERNATENAME`.
+    /// e.g. `/ALTERNATENAME:__pfnDliNotifyHook2=__pfnDliNotifyHook2Default`.
+    pub alias: Option<&'static str>,
+    /// Extra per-kind data. For `Common`: the chunk allocated for it during layout.
+    pub chunk: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct SymbolTable {
+    pub syms: Vec<Symbol>,
+    map: FxHashMap<&'static str, SymId>,
+}
+
+impl SymbolTable {
+    /// Returns the ID for `name`, inserting an `Undefined` entry if absent.
+    /// The `bool` is `true` if the entry was newly created.
+    pub fn intern(&mut self, name: &'static str) -> (SymId, bool) {
+        if let Some(&id) = self.map.get(name) {
+            return (id, false);
+        }
+        let id = self.syms.len() as SymId;
+        self.syms.push(Symbol { name, kind: SymKind::Undefined, alias: None, chunk: NONE });
+        self.map.insert(name, id);
+        (id, true)
+    }
+
+    pub fn find(&self, name: &str) -> Option<SymId> {
+        self.map.get(name).copied()
+    }
+
+    #[inline]
+    pub fn get(&self, id: SymId) -> &Symbol {
+        &self.syms[id as usize]
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, id: SymId) -> &mut Symbol {
+        &mut self.syms[id as usize]
+    }
+
+    /// Follows weak/alternate-name aliases of an undefined symbol to its final target.
+    ///
+    /// e.g. `A` (undefined, alias `B`), `B` (undefined, alias `C`), `C` (defined) => `C`.
+    /// Returns `id` itself if it is defined or has no usable alias.
+    pub fn resolve_alias(&self, id: SymId) -> SymId {
+        let mut cur = id;
+        for _ in 0..32 {
+            let s = self.get(cur);
+            if !matches!(s.kind, SymKind::Undefined | SymKind::Lazy { .. }) {
+                return cur;
+            }
+            match s.alias.and_then(|a| self.find(a)) {
+                Some(next) if next != cur => cur = next,
+                _ => return cur,
+            }
+        }
+        cur
+    }
+}
+
+/// Leaks a `String` to get a `&'static str`.
+///
+/// The linker is a short-lived process; keeping every name alive until exit is
+/// both simpler and faster than reference counting (mold and lld do the same).
+pub fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
