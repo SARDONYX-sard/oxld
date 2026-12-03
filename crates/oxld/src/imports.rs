@@ -85,6 +85,37 @@ pub struct DllImports {
 }
 
 impl ImportTables {
+    /// The names that import libraries give these tables, with their offsets
+    /// in the `.idata` chunk, for the PDB's public symbols (link.exe lists
+    /// them; debuggers show them for addresses in the tables).
+    /// - `__IMPORT_DESCRIPTOR_KERNEL32`: KERNEL32.dll's import directory entry.
+    /// - `__NULL_IMPORT_DESCRIPTOR`: the terminating entry.
+    /// - `KERNEL32_NULL_THUNK_DATA`: the null entry ending KERNEL32.dll's IAT.
+    pub fn table_symbols(&self) -> Vec<(String, u32)> {
+        let mut v = Vec::with_capacity(self.dlls.len().saturating_mul(2).saturating_add(1));
+        // Offsets: within `size`, as laid out by `build` (no wrap).
+        let idt_entry = |k: usize| {
+            self.idt_off
+                .wrapping_add((k as u32).wrapping_mul(IDT_ENTRY))
+        };
+        for (k, d) in self.dlls.iter().enumerate() {
+            // `KERNEL32.dll` -> `KERNEL32`.
+            let stem = d.name.rsplit_once('.').map_or(d.name, |(s, _)| s);
+            v.push((format!("__IMPORT_DESCRIPTOR_{stem}"), idt_entry(k)));
+            let null = d
+                .iat_off
+                .wrapping_add((d.imports.len() as u32).wrapping_mul(PTR));
+            v.push((format!("{stem}_NULL_THUNK_DATA"), null));
+        }
+        if !self.dlls.is_empty() {
+            v.push((
+                "__NULL_IMPORT_DESCRIPTOR".to_string(),
+                idt_entry(self.dlls.len()),
+            ));
+        }
+        v
+    }
+
     /// Groups the *used* imports by DLL and computes the table layout.
     ///
     /// `referenced[sym]` says whether a symbol is the target of some relocation.
@@ -254,5 +285,41 @@ impl ImportTables {
             t[1] = 0x25;
             put_u32(t, 2, disp);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::Idx;
+
+    #[test]
+    fn table_symbol_names_and_offsets() {
+        let dll = |name: &'static str, n: usize, iat_off: u32| DllImports {
+            name,
+            imports: vec![ImportId::from_usize(0); n],
+            ilt_off: 0,
+            iat_off,
+            name_off: 0,
+            hint_name_off: Vec::new(),
+        };
+        // KERNEL32: 2 imports, IAT at 0 (null entry at 16); ucrtbase: 1
+        // import, IAT at 24 (null entry at 32). Directory at 40.
+        let t = ImportTables {
+            dlls: vec![dll("KERNEL32.dll", 2, 0), dll("ucrtbase.dll", 1, 24)],
+            idt_off: 40,
+            ..ImportTables::default()
+        };
+        let names: Vec<(String, u32)> = t.table_symbols();
+        let expect = [
+            ("__IMPORT_DESCRIPTOR_KERNEL32", 40),
+            ("KERNEL32_NULL_THUNK_DATA", 16),
+            ("__IMPORT_DESCRIPTOR_ucrtbase", 60),
+            ("ucrtbase_NULL_THUNK_DATA", 32),
+            ("__NULL_IMPORT_DESCRIPTOR", 80),
+        ];
+        let expect: Vec<(String, u32)> = expect.iter().map(|&(n, o)| (n.to_string(), o)).collect();
+        assert_eq!(names, expect);
+        assert!(ImportTables::default().table_symbols().is_empty());
     }
 }

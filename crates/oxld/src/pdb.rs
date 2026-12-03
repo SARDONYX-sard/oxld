@@ -1459,7 +1459,10 @@ fn collect_publics(lk: &Linker, layout: &Layout) -> Vec<Public> {
         .indices()
         .filter_map(|id| {
             let sym = lk.symtab.get(id);
-            let flags = match sym.kind {
+            // A weak alias (e.g. `??_E` vector deleting destructor -> `??_G`
+            // scalar one) is listed under its own name, at its target.
+            let target = lk.symtab.get(lk.symtab.resolve_alias(id));
+            let flags = match target.kind {
                 SymKind::Defined { file, section, .. } => {
                     let s = section
                         .to_index()
@@ -1472,10 +1475,26 @@ fn collect_publics(lk: &Linker, layout: &Layout) -> Vec<Public> {
                 }
                 SymKind::Thunk(_) => 2,
                 SymKind::Common { .. } | SymKind::Import(_) => 0,
+                // Absolute: the linker's own (e.g. `__guard_flags`) and
+                // objects' (e.g. `__AbsoluteZero`), like link.exe.
+                SymKind::Absolute { .. } => 0,
                 _ => return None,
             };
-            let Addr::Rva(rva) = layout.global_addr(lk, id) else {
-                return None;
+            let rva = match layout.global_addr(lk, id) {
+                Addr::Rva(rva) => rva,
+                // Absolute: in the section map's last ("absolute") entry,
+                // e.g. `__guard_flags` = 0x100 -> segment n+1, offset 0x100.
+                Addr::Abs(value) => {
+                    return Some(Public {
+                        name: sym.name,
+                        flags: 0,
+                        // Fewer than 96 sections (PE limit), so n+1 fits.
+                        segment: (layout.sections.len() as u16).wrapping_add(1),
+                        // Truncation intended: CodeView offsets are 32-bit.
+                        offset: value as u32,
+                    });
+                }
+                _ => return None,
             };
             let (segment, sec_rva) = layout.section_of(rva)?;
             Some(Public {
@@ -1488,6 +1507,22 @@ fn collect_publics(lk: &Linker, layout: &Layout) -> Vec<Public> {
         })
         .filter(|p| !p.name.is_empty())
         .collect();
+    // The import tables' own names (they are built by the linker here, not
+    // taken from the import libraries' objects that define them for link.exe).
+    if !layout.idata_chunk.is_none() {
+        let base = layout.chunks[layout.idata_chunk].rva;
+        for (name, off) in layout.imports.table_symbols() {
+            // Both terms are < image size (< 2 GiB): no overflow.
+            if let Some((segment, sec_rva)) = layout.section_of(base.wrapping_add(off)) {
+                v.push(Public {
+                    name: crate::symtab::leak(name),
+                    flags: 0,
+                    segment,
+                    offset: base.wrapping_add(off).wrapping_sub(sec_rva),
+                });
+            }
+        }
+    }
     v.par_sort_unstable_by(|a, b| {
         a.name
             .cmp(b.name)
