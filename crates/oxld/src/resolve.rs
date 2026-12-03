@@ -88,10 +88,7 @@ pub struct Import {
     pub name: Option<&'static str>,
     /// Ordinal (if `name` is `None`) or a hint (index guess into the DLL's name table).
     pub ordinal_or_hint: u16,
-    /// Code/data/const. Not needed for the import tables themselves (the
-    /// thunk decision is made when loading), but kept for diagnostics and
-    /// future delay-load support.
-    #[expect(dead_code, reason = "kept for diagnostics / delay-load")]
+    /// Code/data/const. Data cannot be delay-loaded (LNK1194).
     pub kind: ImportKind,
     /// The `__imp_X` symbol.
     pub imp_sym: SymId,

@@ -36,7 +36,7 @@ use rustc_hash::FxHashMap;
 
 use crate::error::Result;
 use crate::exports::ExportTable;
-use crate::ids::{ChunkId, FileId, Idx, IndexVec, SectionNumber, SymId};
+use crate::ids::{ChunkId, FileId, Idx, ImportId, IndexVec, SectionNumber, SymId};
 use crate::imports::ImportTables;
 use crate::imports::NO_OFFSET;
 use crate::resolve::{Linker, ObjSym};
@@ -56,7 +56,10 @@ pub const MAX_IMAGE_SIZE: u64 = 0x8000_0000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkSource {
     /// An input section: `files[file].sections[index]` (0-based index into the section table).
-    Section { file: FileId, index: u32 },
+    Section {
+        file: FileId,
+        index: u32,
+    },
     /// Zero-filled storage for a common symbol.
     Common(SymId),
     /// All import thunks.
@@ -69,6 +72,13 @@ pub enum ChunkSource {
     Resources,
     /// The debug directory and CodeView record pointing at the PDB (`/DEBUG`).
     DebugDirectory,
+    /// `/DELAYLOAD` tables (see [`crate::delayimp`]): read-only part
+    /// (descriptors, names), writable part (module handles, IATs), code
+    /// (load thunks, tail merges) and the tail merges' `.pdata` entries.
+    DelayRdata,
+    DelayData,
+    DelayCode,
+    DelayPdata,
 }
 
 /// The unit of layout: a contiguous block placed in an output section.
@@ -120,6 +130,9 @@ pub struct Layout {
     /// Chunks holding the import tables / thunks, or `ChunkId::NONE`.
     pub idata_chunk: ChunkId,
     pub thunks_chunk: ChunkId,
+    /// `/DELAYLOAD` chunks (`ChunkId::NONE` without delay imports), in the
+    /// order of the [`ChunkSource`] variants: read-only, data, code, pdata.
+    pub delay_chunks: [ChunkId; 4],
     /// Export table layout and its chunk (`ChunkId::NONE` without exports).
     pub exports: Option<ExportTable>,
     pub edata_chunk: ChunkId,
@@ -343,7 +356,7 @@ pub fn headers_size(num_sections: u32) -> u32 {
 }
 
 pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Layout> {
-    let imports = ImportTables::build(lk, referenced);
+    let imports = ImportTables::build(lk, referenced)?;
     let mut chunks: IndexVec<ChunkId, Chunk> = IndexVec::new();
 
     // 1. Collect chunks.
@@ -421,6 +434,51 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
             rva: 0,
             file_off: 0,
         });
+    }
+
+    let mut delay_chunks = [ChunkId::NONE; 4];
+    if !imports.delay.is_empty() {
+        let d = &imports.delay;
+        let data = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        let code = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
+        // The IAT is written by the helper at run time: `.data`, not `.rdata`.
+        let parts = [
+            (
+                ChunkSource::DelayRdata,
+                ".rdata$didat",
+                d.rdata_size,
+                8,
+                data,
+            ),
+            (
+                ChunkSource::DelayData,
+                ".data$didat",
+                d.data_size,
+                8,
+                data | IMAGE_SCN_MEM_WRITE,
+            ),
+            (ChunkSource::DelayCode, ".text$zy", d.code_size, 16, code),
+            (
+                ChunkSource::DelayPdata,
+                ".pdata$didat",
+                d.pdata_size(),
+                4,
+                data,
+            ),
+        ];
+        for (slot, (source, name, size, align, characteristics)) in
+            delay_chunks.iter_mut().zip(parts)
+        {
+            *slot = chunks.push(Chunk {
+                source,
+                name,
+                size,
+                align,
+                characteristics,
+                rva: 0,
+                file_off: 0,
+            });
+        }
     }
 
     let dll_name = lk
@@ -586,6 +644,7 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         imports,
         idata_chunk,
         thunks_chunk,
+        delay_chunks,
         exports,
         edata_chunk,
         resources,
@@ -639,13 +698,7 @@ impl Layout {
             } => self.section_addr(lk, file, section, value),
             SymKind::Absolute { value, .. } => Addr::Abs(value),
             SymKind::Common { .. } if !sym.chunk.is_none() => Addr::Rva(self.chunks[sym.chunk].rva),
-            SymKind::Import(i)
-                if !self.idata_chunk.is_none() && self.imports.iat_slot[i] != NO_OFFSET =>
-            {
-                let slot = self.imports.iat_slot[i];
-                // Both terms are < image size (< 2 GiB), so the sum fits in u32.
-                Addr::Rva(self.chunks[self.idata_chunk].rva.wrapping_add(slot))
-            }
+            SymKind::Import(i) => self.iat_slot_rva(i).map_or(Addr::Undefined, Addr::Rva),
             SymKind::Thunk(i)
                 if !self.thunks_chunk.is_none() && self.imports.thunk_off[i] != NO_OFFSET =>
             {
@@ -655,6 +708,19 @@ impl Layout {
             SymKind::ImageBase => Addr::Rva(0),
             _ => Addr::Undefined,
         }
+    }
+
+    /// RVA of import `i`'s IAT slot (`__imp_X`): in the delay IAT for a
+    /// `/DELAYLOAD` DLL, else in `.idata`. `None` if the import is unused.
+    pub fn iat_slot_rva(&self, i: ImportId) -> Option<u32> {
+        // Chunk RVA + in-chunk offset: both < image size (< 2 GiB), no overflow.
+        let delay = self.imports.delay.slot[i];
+        if delay != NO_OFFSET && !self.delay_chunks[1].is_none() {
+            return Some(self.chunks[self.delay_chunks[1]].rva.wrapping_add(delay));
+        }
+        let slot = self.imports.iat_slot[i];
+        (slot != NO_OFFSET && !self.idata_chunk.is_none())
+            .then(|| self.chunks[self.idata_chunk].rva.wrapping_add(slot))
     }
 
     /// Address of `value` bytes into `section` of `file`.

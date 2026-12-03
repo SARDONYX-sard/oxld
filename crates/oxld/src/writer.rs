@@ -323,6 +323,10 @@ pub fn build_base_relocs(lk: &Linker, layout: &Layout) -> Result<Vec<u8>> {
         })
         .collect::<Result<_>>()?;
     let mut sites: Vec<(u32, u16)> = per_chunk.into_iter().flatten().collect();
+    if !layout.delay_chunks[1].is_none() {
+        let data_rva = layout.chunks[layout.delay_chunks[1]].rva;
+        sites.extend(layout.imports.delay.base_reloc_sites(data_rva));
+    }
     sites.par_sort_unstable();
 
     Ok(encode_base_relocs(&sites))
@@ -483,8 +487,46 @@ fn write_into(
                     Ok(())
                 }
                 ChunkSource::Thunks => {
-                    let idata_rva = layout.chunks[layout.idata_chunk].rva;
-                    layout.imports.write_thunks(out, c.rva, idata_rva);
+                    let slot = |i| layout.iat_slot_rva(i).unwrap_or(0);
+                    layout.imports.write_thunks(out, c.rva, slot);
+                    Ok(())
+                }
+                ChunkSource::DelayRdata => {
+                    let data_rva = layout.chunks[layout.delay_chunks[1]].rva;
+                    layout.imports.delay.write_rdata(lk, out, c.rva, data_rva);
+                    Ok(())
+                }
+                ChunkSource::DelayData => {
+                    let code_rva = layout.chunks[layout.delay_chunks[2]].rva;
+                    layout
+                        .imports
+                        .delay
+                        .write_data(out, code_rva, layout.image_base);
+                    Ok(())
+                }
+                ChunkSource::DelayCode => {
+                    let rdata_rva = layout.chunks[layout.delay_chunks[0]].rva;
+                    let data_rva = layout.chunks[layout.delay_chunks[1]].rva;
+                    // Resolved through `/INCLUDE`, so normally defined; an
+                    // undefined helper was already reported (or /FORCE).
+                    let helper = lk
+                        .symtab
+                        .find(crate::delayimp::HELPER)
+                        .map(|id| layout.global_addr(lk, id));
+                    let helper_rva = match helper {
+                        Some(Addr::Rva(rva)) => rva,
+                        _ => 0,
+                    };
+                    layout
+                        .imports
+                        .delay
+                        .write_code(out, c.rva, rdata_rva, data_rva, helper_rva);
+                    Ok(())
+                }
+                ChunkSource::DelayPdata => {
+                    let rdata_rva = layout.chunks[layout.delay_chunks[0]].rva;
+                    let code_rva = layout.chunks[layout.delay_chunks[2]].rva;
+                    layout.imports.delay.write_pdata(out, code_rva, rdata_rva);
                     Ok(())
                 }
                 ChunkSource::Exports => {
@@ -699,6 +741,11 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
         // wrapping: in-image offsets (< 2 GiB).
         dirs[dir::IMPORT] = (rva.wrapping_add(t.idt_off), t.idt_size);
         dirs[dir::IAT] = (rva.wrapping_add(t.iat_off), t.iat_size);
+    }
+    if !layout.delay_chunks[0].is_none() {
+        // The descriptors start the read-only delay chunk.
+        let rva = layout.chunks[layout.delay_chunks[0]].rva;
+        dirs[dir::DELAY_IMPORT] = (rva, layout.imports.delay.dir_size);
     }
     if let (Some(ci), Some(d)) = (layout.debug_chunk.get(), &layout.debug_dir) {
         // Only the 28-byte IMAGE_DEBUG_DIRECTORY entry; the CodeView record follows it.

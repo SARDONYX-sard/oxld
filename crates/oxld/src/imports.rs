@@ -37,6 +37,8 @@
 
 use oxld_coff::bytes::{put_u32, put_u64};
 
+use crate::delayimp::DelayTables;
+use crate::error::{Result, warn};
 use crate::ids::{ImportId, IndexVec, SymId};
 use crate::resolve::Linker;
 use crate::symtab::SymKind;
@@ -70,6 +72,9 @@ pub struct ImportTables {
     pub thunk_off: IndexVec<ImportId, u32>,
     /// Total size of the thunk chunk.
     pub thunks_size: u32,
+    /// Imports of `/DELAYLOAD` DLLs (not in the tables above, except for
+    /// their `jmp [__imp_X]` thunks).
+    pub delay: DelayTables,
 }
 
 #[derive(Debug)]
@@ -119,7 +124,7 @@ impl ImportTables {
     /// Groups the *used* imports by DLL and computes the table layout.
     ///
     /// `referenced[sym]` says whether a symbol is the target of some relocation.
-    pub fn build(lk: &Linker, referenced: &IndexVec<SymId, bool>) -> Self {
+    pub fn build(lk: &Linker, referenced: &IndexVec<SymId, bool>) -> Result<Self> {
         let n = lk.imports.len();
         let mut t = Self {
             iat_slot: IndexVec::from_vec(vec![NO_OFFSET; n]),
@@ -128,6 +133,13 @@ impl ImportTables {
         };
 
         // Which imports are used, and does each need a thunk?
+        let mut delayed: Vec<ImportId> = Vec::new();
+        let is_delayed = |dll: &str| {
+            lk.config
+                .delay_loads
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(dll))
+        };
         let is_ref = |id: SymId| referenced.get(id).copied().unwrap_or(false);
         for (i, imp) in lk.imports.iter_enumerated() {
             // The symbol table may have been resolved to something else (e.g. a
@@ -147,6 +159,10 @@ impl ImportTables {
                 // `saturating_add` keeps a hypothetical overflow from wrapping to a small offset.
                 t.thunks_size = t.thunks_size.saturating_add(THUNK_SIZE);
             }
+            if is_delayed(imp.dll) {
+                delayed.push(i);
+                continue;
+            }
             // Group by DLL name, case-insensitively (`kernel32.dll` == `KERNEL32.dll`).
             match t
                 .dlls
@@ -164,8 +180,19 @@ impl ImportTables {
                 }),
             }
         }
+        t.delay = DelayTables::build(lk, &delayed)?;
+        // link.exe: LNK4199 for a /DELAYLOAD DLL nothing imports from.
+        for d in &lk.config.delay_loads {
+            if !t.delay.dlls.iter().any(|x| x.name.eq_ignore_ascii_case(d)) {
+                warn(
+                    "LINK",
+                    4199,
+                    format_args!("/DELAYLOAD:{d} ignored; no imports found from {d}"),
+                );
+            }
+        }
         if t.dlls.is_empty() {
-            return t;
+            return Ok(t);
         }
 
         // Layout (all offsets relative to the chunk start). The IAT comes
@@ -221,7 +248,7 @@ impl ImportTables {
                 t.iat_slot[i] = d.iat_off.wrapping_add((k as u32).wrapping_mul(PTR));
             }
         }
-        t
+        Ok(t)
     }
 
     /// Fills the `.idata` chunk. `buf` is exactly [`Self::size`] bytes; `rva` is its RVA.
@@ -268,13 +295,19 @@ impl ImportTables {
     ///
     /// Each thunk: `FF 25 <disp32>` = `jmp qword ptr [rip + disp32]`, where
     /// `disp32 = IAT slot RVA - (thunk RVA + 6)` (RIP points past the 6-byte instruction).
-    pub fn write_thunks(&self, buf: &mut [u8], thunks_rva: u32, idata_rva: u32) {
+    /// `slot_rva(i)` is the RVA of import `i`'s IAT slot (normal or delay).
+    pub fn write_thunks(
+        &self,
+        buf: &mut [u8],
+        thunks_rva: u32,
+        slot_rva: impl Fn(ImportId) -> u32,
+    ) {
         buf.fill(0xcc); // int3 padding
         for (i, &off) in self.thunk_off.iter_enumerated() {
             if off == NO_OFFSET {
                 continue;
             }
-            let slot_rva = idata_rva.wrapping_add(self.iat_slot[i]);
+            let slot_rva = slot_rva(i);
             let next_ip = thunks_rva.wrapping_add(off).wrapping_add(6);
             // wrapping: the displacement is a two's-complement 32-bit value; the
             // whole image is < 4 GiB so it always fits (i32 range is checked by

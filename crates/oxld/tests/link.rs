@@ -758,6 +758,70 @@ fn msvc_c_dynamic_crt() {
     compare_with_link_exe(&["c_crt.c"], &["/O2", "/MD"], &[]);
 }
 
+/// `/DELAYLOAD`: version.dll is loaded by the first call into it (through
+/// `__delayLoadHelper2` from delayimp.lib), not at startup. The fixture
+/// prints whether it was loaded before/after, as link.exe's output does.
+#[test]
+fn msvc_delay_load() {
+    compare_with_link_exe(
+        &["delay_main.c"],
+        &["/O2", "/MD"],
+        &["version.lib", "delayimp.lib", "/DELAYLOAD:version.dll"],
+    );
+}
+
+/// `/DELAYLOAD` of a missing DLL: the helper's "module not found" exception
+/// unwinds through the tail merge (needs its `.pdata`/unwind info) and is
+/// caught by the program.
+#[test]
+fn msvc_delay_load_missing_dll_exception() {
+    let Some(env) = msvc_env() else {
+        eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(
+        fixtures.join("delay_missing.c"),
+        dir.path().join("delay_missing.c"),
+    )
+    .unwrap();
+    // An import library for `nosuch.dll`, which does not exist.
+    std::fs::write(
+        dir.path().join("nosuch.def"),
+        "LIBRARY nosuch\nEXPORTS\n  ghost_fn\n",
+    )
+    .unwrap();
+    let def = [
+        "/nologo",
+        "/def:nosuch.def",
+        "/machine:x64",
+        "/out:nosuch.lib",
+    ];
+    msvc(env, dir.path(), "lib.exe", &def);
+    msvc(
+        env,
+        dir.path(),
+        "cl.exe",
+        &["/nologo", "/c", "/O2", "delay_missing.c"],
+    );
+    let args = [
+        "/nologo",
+        "delay_missing.obj",
+        "nosuch.lib",
+        "delayimp.lib",
+        "/DELAYLOAD:nosuch.dll",
+        "/OUT:ox.exe",
+    ];
+    msvc(env, dir.path(), env!("CARGO_BIN_EXE_oxld"), &args);
+    let out = run(&dir.path().join("ox.exe"));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "caught missing dll"
+    );
+}
+
 #[test]
 fn msvc_cpp_static_crt() {
     compare_with_link_exe(

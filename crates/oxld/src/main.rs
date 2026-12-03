@@ -18,6 +18,7 @@
 
 mod cmdline;
 mod config;
+mod delayimp;
 mod error;
 mod exports;
 mod gc;

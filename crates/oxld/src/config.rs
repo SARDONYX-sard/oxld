@@ -283,6 +283,15 @@ pub struct Config {
     /// - e.g. `/INCLUDE:_tls_used` forces the TLS directory to exist.
     pub includes: Vec<String>,
 
+    /// `/DELAYLOAD:dll` (repeatable), lowercased
+    ///
+    /// - Meaning: load `dll` on the first call into it instead of at startup
+    ///   (see [`crate::delayimp`]).
+    /// - Action: its imports go to the delay import tables, and
+    ///   `__delayLoadHelper2` (from `delayimp.lib`) becomes required.
+    /// - e.g. `/DELAYLOAD:user32.dll delayimp.lib`.
+    pub delay_loads: Vec<String>,
+
     /// `/ALTERNATENAME:from=to` (repeatable)
     ///
     /// - Meaning: "if nothing defines `from`, use `to` instead".
@@ -399,6 +408,7 @@ impl Default for Config {
             no_default_libs_all: false,
             no_default_libs: Vec::new(),
             includes: Vec::new(),
+            delay_loads: Vec::new(),
             alternate_names: Vec::new(),
             merges: Vec::new(),
             force: false,
@@ -656,6 +666,15 @@ impl Config {
                     None => c.no_default_libs_all = true,
                 },
                 "include" => c.includes.push(req()?.to_string()),
+                "delayload" => {
+                    let dll = req()?.to_ascii_lowercase();
+                    if c.delay_loads.is_empty() {
+                        c.includes.push(crate::delayimp::HELPER.to_string());
+                    }
+                    if !c.delay_loads.contains(&dll) {
+                        c.delay_loads.push(dll);
+                    }
+                }
                 "alternatename" => c
                     .alternate_names
                     .push(parse_pair("/ALTERNATENAME", req()?)?),
@@ -666,6 +685,9 @@ impl Config {
                 "brepro" => c.brepro = true,
                 // Accepted and intentionally ignored (no effect on a basic link yet).
                 "nologo"
+                // `/DELAY:UNLOAD|NOBIND`: oxld writes neither the unload
+                // nor the bound IAT copy (NOBIND is the effective default).
+                | "delay"
                 | "incremental"
                 | "errorreport"
                 | "allowisolation"
@@ -840,6 +862,22 @@ mod tests {
         assert!(!icf(&["a.obj", "/DEBUG"]));
         assert!(icf(&["a.obj", "/DEBUG", "/OPT:REF,ICF=3"]));
         assert!(!icf(&["a.obj", "/OPT:NOICF"]));
+    }
+
+    #[test]
+    fn delay_load_requires_the_helper_once() {
+        let args: Vec<String> = [
+            "a.obj",
+            "/DELAYLOAD:User32.dll",
+            "/delayload:user32.dll",
+            "/DELAYLOAD:x.dll",
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+        let c = Config::parse(&args).unwrap();
+        assert_eq!(c.delay_loads, ["user32.dll", "x.dll"]);
+        assert_eq!(c.includes, ["__delayLoadHelper2"]);
     }
 
     #[test]
