@@ -28,6 +28,7 @@ mod pdb;
 mod resolve;
 mod resources;
 mod symtab;
+mod typemerge;
 mod writer;
 
 use std::path::PathBuf;

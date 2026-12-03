@@ -6,6 +6,12 @@
 static int static_counter = 3;
 int global_value = 7;
 
+struct Point {
+    int x;
+    long long y;
+};
+struct Point g_point = {1, 2};
+
 __declspec(noinline) int helper(int x) {
     return x * 2 + static_counter;
 }
@@ -42,6 +48,13 @@ int main(void) {
         printf("var %s\n", si->Name);
     if (SymFromName(p, "static_counter", si))
         printf("static %s\n", si->Name);
-    printf("%d\n", helper(1));
+    if (SymGetTypeFromName(p, mi.BaseOfImage, "Point", si))
+        printf("type %s size %lu\n", si->Name, si->Size);
+    if (SymFromName(p, "g_point", si)) {
+        DWORD tag = 0;
+        SymGetTypeInfo(p, mi.BaseOfImage, si->TypeIndex, TI_GET_SYMTAG, &tag);
+        printf("var %s size %lu tag %lu\n", si->Name, si->Size, tag);
+    }
+    printf("%d\n", helper(g_point.x));
     return 0;
 }

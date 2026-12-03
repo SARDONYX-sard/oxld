@@ -820,7 +820,8 @@ fn normalized_rsrc(image: &[u8]) -> Vec<u8> {
 
 /// A `cl /Z7` program linked with `/DEBUG` asks dbghelp.dll (the library
 /// behind debuggers' and Rust's backtraces) about itself: the PDB must load
-/// and resolve a function name, its source line and global/static variables.
+/// and resolve a function name, its source line, global/static variables and
+/// a struct type (merged from `.debug$T`), exactly as with link.exe's PDB.
 #[test]
 fn msvc_pdb_symbols_and_lines() {
     let Some(env) = msvc_env() else {
@@ -837,20 +838,29 @@ fn msvc_pdb_symbols_and_lines() {
         &["/nologo", "/c", "/Z7", "/Od", "pdb_main.c"],
     );
     let oxld = env!("CARGO_BIN_EXE_oxld");
-    msvc(
-        env,
-        dir.path(),
-        oxld,
-        &["/nologo", "/DEBUG", "pdb_main.obj", "dbghelp.lib"],
-    );
-    let out = run(&dir.path().join("pdb_main.exe"));
-    assert!(out.status.success(), "{out:?}");
-    let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let mut outputs = Vec::new();
+    for (linker, exe) in [(oxld, "ox.exe"), ("link.exe", "ms.exe")] {
+        let out_arg = format!("/OUT:{exe}");
+        let args = [
+            "/nologo",
+            "/DEBUG",
+            "/INCREMENTAL:NO",
+            "pdb_main.obj",
+            "dbghelp.lib",
+            &out_arg,
+        ];
+        msvc(env, dir.path(), linker, &args);
+        let out = run(&dir.path().join(exe));
+        assert!(out.status.success(), "{exe}: {out:?}");
+        outputs.push(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"));
+    }
+    // symtype 3 = SymPdb; tag 11 = SymTagUDT.
     assert_eq!(
-        text,
-        "symtype 3 lines 1\nsym helper+1\nline pdb_main.c:9\nvar global_value\nstatic static_counter\n5\n",
-        "3 = SymPdb"
+        outputs[0],
+        "symtype 3 lines 1\nsym helper+1\nline pdb_main.c:15\nvar global_value\n\
+         static static_counter\ntype Point size 16\nvar g_point size 16 tag 11\n5\n"
     );
+    assert_eq!(outputs[0], outputs[1], "oxld vs link.exe");
 }
 
 /// `.res` input and `/MANIFEST:EMBED`: the program finds every resource,

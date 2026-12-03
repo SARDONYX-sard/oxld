@@ -14,11 +14,13 @@
 //!
 //! - Written: functions and global/static variables (names, addresses),
 //!   line tables (address -> `file:line`), public symbols, section info.
-//! - Not yet: type information. Type indices that refer to compiler-defined
-//!   types (>= 0x1000) are cleared to 0 ("no type"); built-in types such as
-//!   `int` (< 0x1000) are kept. Inline-site records are dropped (their callee
-//!   is a type-stream ID). So debuggers show call stacks and source lines, but
-//!   not the types of variables.
+//! - Types: the objects' `.debug$T` records are merged into the TPI/IPI
+//!   streams (see [`crate::typemerge`]) and the type indices in symbols are
+//!   rewritten to the merged numbering, so debuggers show variables with
+//!   their types, and inlined functions.
+//! - Not yet: objects whose types live in a separate PDB (`cl /Zi`, type
+//!   server) or a precompiled header; their symbols keep only built-in types.
+//!   Frame data (`DEBUG_S_FRAMEDATA`, used for x86 only) is dropped.
 //!
 //! # File structure (MSF = "multi-stream file")
 //!
@@ -36,9 +38,10 @@
 //! ```text
 //! 0  old directory (empty)         5  /LinkInfo (empty)
 //! 1  PDB info: GUID, age, names    6  /names: string table (source file names)
-//! 2  TPI: types (empty)            7  globals hash   8 publics hash
+//! 2  TPI: types                    7  globals hash   8 publics hash
 //! 3  DBI: modules, sections        9  symbol records (globals + publics)
-//! 4  IPI: type IDs (empty)         10 section headers   11.. one per module
+//! 4  IPI: type IDs                 10 section headers
+//!                                  11/12 TPI/IPI hashes   13.. one per module
 //! ```
 //!
 //! A *module* is one object file (`foo.obj`, or `bar.obj` inside `x.lib`);
@@ -63,6 +66,7 @@ use crate::ids::{ChunkId, Idx};
 use crate::layout::{Addr, ChunkSource, Layout};
 use crate::resolve::Linker;
 use crate::symtab::SymKind;
+use crate::typemerge::{self, RefKind, TypeMap, TypeStream};
 use crate::writer::{RelocCtx, section_header};
 use crate::{bail, err};
 
@@ -98,32 +102,32 @@ impl Put for Vec<u8> {
     }
 }
 
-fn rd16(b: &[u8], off: usize) -> Option<u16> {
+pub(crate) fn rd16(b: &[u8], off: usize) -> Option<u16> {
     let s = b.get(off..off.checked_add(2)?)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
-fn rd32(b: &[u8], off: usize) -> Option<u32> {
+pub(crate) fn rd32(b: &[u8], off: usize) -> Option<u32> {
     let s = b.get(off..off.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 /// Overwrites a u32 at `off`. Callers only patch offsets inside records they
 /// built (so in bounds); out-of-range writes are ignored instead of panicking.
-fn wr32(b: &mut [u8], off: usize, v: u32) {
+pub(crate) fn wr32(b: &mut [u8], off: usize, v: u32) {
     if let Some(s) = off.checked_add(4).and_then(|e| b.get_mut(off..e)) {
         s.copy_from_slice(&v.to_le_bytes());
     }
 }
 
-fn wr16(b: &mut [u8], off: usize, v: u16) {
+pub(crate) fn wr16(b: &mut [u8], off: usize, v: u16) {
     if let Some(s) = off.checked_add(2).and_then(|e| b.get_mut(off..e)) {
         s.copy_from_slice(&v.to_le_bytes());
     }
 }
 
 /// NUL-terminated string starting at `off` (without the NUL; to the end if none).
-fn cstr_at(b: &[u8], off: usize) -> &[u8] {
+pub(crate) fn cstr_at(b: &[u8], off: usize) -> &[u8] {
     let s = b.get(off..).unwrap_or_default();
     s.iter().position(|&c| c == 0).map_or(s, |n| &s[..n])
 }
@@ -628,8 +632,15 @@ fn named_stream_map(names: &[(&str, u32)]) -> Vec<u8> {
 /// ```text
 /// u32 Version 20000404 (VC70), u32 Signature (a timestamp), u32 Age, GUID[16]
 /// named stream map, u32 0 ("niMac", unused)
+/// u32 feature signatures: 20140508 (VC140) = the IPI stream is in use
 /// ```
-fn info_stream(signature: u32, age: u32, guid: [u8; 16], named: &[(&str, u32)]) -> Vec<u8> {
+fn info_stream(
+    signature: u32,
+    age: u32,
+    guid: [u8; 16],
+    named: &[(&str, u32)],
+    has_ipi: bool,
+) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
     v.u32(20000404);
     v.u32(signature);
@@ -637,30 +648,9 @@ fn info_stream(signature: u32, age: u32, guid: [u8; 16], named: &[(&str, u32)]) 
     v.extend_from_slice(&guid);
     v.extend(named_stream_map(named));
     v.u32(0);
-    v
-}
-
-/// TPI/IPI stream with no records (type info is not merged yet).
-///
-/// ```text
-/// u32 Version 20040203 (V80), u32 HeaderSize 56,
-/// u32 TypeIndexBegin 0x1000, u32 TypeIndexEnd (= begin: none), u32 RecordBytes 0,
-/// u16 HashStreamIndex 0xFFFF (none), u16 HashAuxStreamIndex 0xFFFF,
-/// u32 HashKeySize 4, u32 NumHashBuckets 0x3FFFF,
-/// 3 x (i32 Offset, u32 Length) of buffers in the hash stream: all 0
-/// ```
-fn empty_type_stream() -> Vec<u8> {
-    let mut v: Vec<u8> = Vec::new();
-    v.u32(20040203);
-    v.u32(56);
-    v.u32(0x1000);
-    v.u32(0x1000);
-    v.u32(0);
-    v.u16(0xFFFF);
-    v.u16(0xFFFF);
-    v.u32(4);
-    v.u32(0x3FFFF);
-    v.extend_from_slice(&[0; 24]);
+    if has_ipi {
+        v.u32(20140508);
+    }
     v
 }
 
@@ -765,37 +755,35 @@ fn closes_scope(kind: u16) -> bool {
     matches!(kind, S_END | S_PROC_ID_END | S_INLINESITE_END)
 }
 
-/// Clears references to compiler-defined types (index >= 0x1000) in a
-/// record body, keeping built-in types (e.g. 0x74 = `int`). Returns `false`
-/// for kinds whose layout is unknown (they must not be passed through, as
-/// they might hold type indices that would be wrong).
+/// Appends the positions (offsets in the record body, after the 4-byte
+/// prefix) of the type indices in a symbol record, and which stream they
+/// point into. Returns `false` for kinds whose layout is unknown (they must
+/// not be passed through, as they might hold type indices that would be wrong).
 ///
 /// Positions are those of LLVM's `discoverTypeIndicesInSymbol`.
-fn clear_type_refs(kind: u16, body: &mut [u8]) -> bool {
-    fn clear_at(body: &mut [u8], off: usize) {
-        if rd32(body, off).is_some_and(|t| t >= 0x1000) {
-            wr32(body, off, 0);
-        }
-    }
-    let mut clear = |off: usize| clear_at(body, off);
+fn symbol_type_refs(kind: u16, body: &[u8], out: &mut Vec<(usize, RefKind)>) -> bool {
+    use RefKind::{Id, Type};
     match kind {
-        // Function type (`*_ID`: a function ID in the IPI stream) after
-        // pParent, pEnd, pNext, CodeSize, DbgStart, DbgEnd.
-        S_GPROC32 | S_LPROC32 | S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC | S_LPROC32_DPC_ID => {
-            clear(24)
-        }
+        // Function type after pParent, pEnd, pNext, CodeSize, DbgStart, DbgEnd.
+        S_GPROC32 | S_LPROC32 | S_LPROC32_DPC => out.push((24, Type)),
+        // The `*_ID` forms hold a function ID (IPI) there instead.
+        S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC_ID => out.push((24, Id)),
         // Type first: e.g. S_GDATA32 = Type, Offset, Segment, Name.
         S_UDT | S_GDATA32 | S_LDATA32 | S_GTHREAD32 | S_LTHREAD32 | S_FILESTATIC | S_LOCAL
-        | S_REGISTER | S_CONSTANT | S_BUILDINFO => clear(0),
+        | S_REGISTER | S_CONSTANT => out.push((0, Type)),
+        // Build info: an `LF_BUILDINFO` ID (compiler, flags, source file).
+        S_BUILDINFO => out.push((0, Id)),
         // Offset, then Type.
-        S_BPREL32 | S_REGREL32 | S_REGREL32_INDIR => clear(4),
+        S_BPREL32 | S_REGREL32 | S_REGREL32_INDIR => out.push((4, Type)),
         // Offset u32, Section u16, pad/len u16, then Type.
-        S_CALLSITEINFO | S_HEAPALLOCSITE | S_INLINESITE | S_INLINESITE2 => clear(8),
+        S_CALLSITEINFO | S_HEAPALLOCSITE => out.push((8, Type)),
+        // pParent, pEnd, then the inlined function's ID.
+        S_INLINESITE | S_INLINESITE2 => out.push((8, Id)),
         // u32 Count, then Count function IDs.
         S_CALLERS | S_CALLEES | S_INLINEES => {
             let n = rd32(body, 0).unwrap_or(0) as usize;
             for i in 0..n.min(body.len() / 4) {
-                clear_at(body, 4usize.wrapping_add(i.wrapping_mul(4)));
+                out.push((4usize.wrapping_add(i.wrapping_mul(4)), Id));
             }
         }
         // No type references.
@@ -846,6 +834,12 @@ fn global_name(rec: &[u8]) -> &[u8] {
         S_PROCREF | S_LPROCREF => 14,
         // Data: Type u32, Offset u32, Segment u16, Name.
         S_GDATA32 | S_LDATA32 | S_GTHREAD32 | S_LTHREAD32 => 14,
+        // UDT: Type u32, Name.
+        S_UDT => 8,
+        // Constant: Type u32, Value (numeric leaf), Name.
+        S_CONSTANT => {
+            8usize.saturating_add(typemerge::numeric_len(rec.get(8..).unwrap_or_default()))
+        }
         _ => return &[],
     };
     cstr_at(rec, off)
@@ -867,6 +861,7 @@ const DEBUG_S_SYMBOLS: u32 = 0xF1;
 const DEBUG_S_LINES: u32 = 0xF2;
 const DEBUG_S_STRINGTABLE: u32 = 0xF3;
 const DEBUG_S_FILECHKSMS: u32 = 0xF4;
+const DEBUG_S_INLINEELINES: u32 = 0xF6;
 /// High bit set: the linker must ignore the subsection.
 const DEBUG_S_IGNORE: u32 = 0x8000_0000;
 /// First u32 of `.debug$S` and of a module stream: CodeView C13 format.
@@ -942,7 +937,7 @@ fn module_names(display: &str) -> (String, String) {
 struct ModuleBuilder<'a> {
     modi: u16,
     /// The module's string table subsection (file names, `S_FILESTATIC` names).
-    strtab: &'a [u8],
+    strtab: &'static [u8],
     syms: Vec<u8>,
     c13: Vec<u8>,
     sym_fixups: Vec<(usize, &'static [u8])>,
@@ -953,9 +948,25 @@ struct ModuleBuilder<'a> {
     scopes: Vec<usize>,
     /// > 0 while skipping an inline site and everything nested in it.
     skip_depth: u32,
+    /// The object's type map, if its types were merged.
+    types: Option<&'a TypeMap>,
+    /// The merged IPI stream (to turn function IDs into function types).
+    ipi: &'a TypeStream,
+    /// Scratch list of type index positions.
+    refs: Vec<(usize, RefKind)>,
 }
 
 impl ModuleBuilder<'_> {
+    /// Rewrites one object type index into the merged numbering. Without
+    /// merged types only built-in types (< 0x1000) survive.
+    fn map_type(&self, ti: u32, kind: RefKind) -> u32 {
+        match self.types {
+            Some(m) => m.get(ti, kind),
+            None if ti < typemerge::FIRST_INDEX => ti,
+            None => 0,
+        }
+    }
+
     /// Adds the records of one `DEBUG_S_SYMBOLS` subsection.
     fn add_symbols(&mut self, data: &[u8], strtab: &'static [u8]) {
         let mut off = 0usize;
@@ -967,8 +978,8 @@ impl ModuleBuilder<'_> {
             };
             off = end;
 
-            // Inline sites name their callee by a type-stream ID, which is not
-            // available yet: drop them with everything nested inside.
+            // Inline sites name their callee by an IPI ID; without merged
+            // types, drop them with everything nested inside.
             if self.skip_depth > 0 {
                 if opens_scope(kind) {
                     self.skip_depth = self.skip_depth.saturating_add(1);
@@ -977,10 +988,11 @@ impl ModuleBuilder<'_> {
                 }
                 continue;
             }
-            if matches!(kind, S_INLINESITE | S_INLINESITE2) {
+            if self.types.is_none() && matches!(kind, S_INLINESITE | S_INLINESITE2) {
                 self.skip_depth = 1;
                 continue;
             }
+            let id_kind = kind;
 
             // The `*_ID` forms reference IPI function IDs; the PDB uses the
             // plain forms (as lld and link.exe do).
@@ -994,7 +1006,33 @@ impl ModuleBuilder<'_> {
             let mut r = rec.to_vec();
             wr16(&mut r, 2, kind);
             finish_record(&mut r);
-            let known = clear_type_refs(kind, &mut r[4..]);
+            let mut refs = std::mem::take(&mut self.refs);
+            refs.clear();
+            let known = symbol_type_refs(id_kind, &r[4..], &mut refs);
+            for &(off, k) in &refs {
+                let pos = off.saturating_add(4);
+                if let Some(ti) = rd32(&r, pos) {
+                    wr32(&mut r, pos, self.map_type(ti, k));
+                }
+            }
+            self.refs = refs;
+            if matches!(id_kind, S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC_ID) {
+                // The plain form holds the function's *type*: take it from the
+                // LF_FUNC_ID / LF_MFUNC_ID record (u32 at body+4 in both).
+                let id = rd32(&r, 28).unwrap_or(0);
+                let ty = self
+                    .ipi
+                    .record(id)
+                    .filter(|f| {
+                        matches!(
+                            rd16(f, 2),
+                            Some(typemerge::leaf::LF_FUNC_ID | typemerge::leaf::LF_MFUNC_ID)
+                        )
+                    })
+                    .and_then(|f| rd32(f, 8))
+                    .unwrap_or(0);
+                wr32(&mut r, 28, ty);
+            }
             let depth = self.scopes.len();
             match kind {
                 // Global-only records: not in the module stream.
@@ -1002,8 +1040,14 @@ impl ModuleBuilder<'_> {
                     self.globals.extend_from_slice(&r);
                     continue;
                 }
-                // Types: useless without the type stream.
-                S_UDT | S_CONSTANT if depth == 0 => continue,
+                // File-scope typedefs and constants: globals only (useless
+                // without merged types).
+                S_UDT | S_CONSTANT if depth == 0 => {
+                    if self.types.is_some() {
+                        self.globals.extend_from_slice(&r);
+                    }
+                    continue;
+                }
                 _ => {}
             }
             if !known {
@@ -1066,6 +1110,26 @@ impl ModuleBuilder<'_> {
         start
     }
 
+    /// Copies an inlinee lines subsection (where each inlined function is
+    /// defined: function ID, file, line), rewriting the function IDs:
+    /// `u32 Signature` (0, or 1 = entries list extra files), then entries of
+    /// `u32 Inlinee, u32 FileId, u32 Line [, u32 Count, u32 Files[Count]]`.
+    fn add_inlinee_lines(&mut self, data: &[u8]) {
+        let mut v = data.to_vec();
+        let extra = rd32(data, 0) == Some(1);
+        let mut off = 4usize;
+        while let Some(id) = rd32(&v, off) {
+            let mapped = self.map_type(id, RefKind::Id);
+            wr32(&mut v, off, mapped);
+            off = off.saturating_add(12);
+            if extra {
+                let n = rd32(&v, off).unwrap_or(0) as usize;
+                off = off.saturating_add(4).saturating_add(n.saturating_mul(4));
+            }
+        }
+        self.push_subsection(DEBUG_S_INLINEELINES, &v);
+    }
+
     /// Copies a file checksums subsection, recording each file name so its
     /// offset can be replaced by the /names offset. Entries keep their
     /// positions, so line tables referring to them stay valid:
@@ -1089,7 +1153,13 @@ impl ModuleBuilder<'_> {
 }
 
 /// Converts the `.debug$S` sections of object `fi` into its module stream.
-fn build_module(ctx: &RelocCtx<'_>, fi: crate::ids::FileId, layout: &Layout) -> Result<Module> {
+fn build_module(
+    ctx: &RelocCtx<'_>,
+    fi: crate::ids::FileId,
+    layout: &Layout,
+    types: Option<&TypeMap>,
+    ipi: &TypeStream,
+) -> Result<Module> {
     let lk = ctx.lk;
     let f = &lk.files[fi];
     let modi = fi.index() as u16; // module count is checked to fit in u16 by the caller
@@ -1163,6 +1233,9 @@ fn build_module(ctx: &RelocCtx<'_>, fi: crate::ids::FileId, layout: &Layout) -> 
         globals: Vec::new(),
         scopes: Vec::new(),
         skip_depth: 0,
+        types,
+        ipi,
+        refs: Vec::new(),
     };
     for (kind, body) in &subsections {
         match *kind {
@@ -1171,8 +1244,9 @@ fn build_module(ctx: &RelocCtx<'_>, fi: crate::ids::FileId, layout: &Layout) -> 
                 b.push_subsection(DEBUG_S_LINES, body);
             }
             DEBUG_S_FILECHKSMS => b.add_checksums(body, b.strtab),
-            // String table: replaced by /names. Frame data, inlinee lines,
-            // cross-module imports/exports: not supported yet (dropped).
+            DEBUG_S_INLINEELINES if b.types.is_some() => b.add_inlinee_lines(body),
+            // String table: replaced by /names. Frame data, cross-module
+            // imports/exports: not supported (dropped).
             _ => {}
         }
     }
@@ -1489,7 +1563,9 @@ mod stream {
     pub const PUBLICS: u16 = 8;
     pub const SYM_RECORDS: u16 = 9;
     pub const SECTION_HEADERS: u16 = 10;
-    pub const FIRST_MODULE: u16 = 11;
+    pub const TPI_HASH: u16 = 11;
+    pub const IPI_HASH: u16 = 12;
+    pub const FIRST_MODULE: u16 = 13;
 }
 
 /// The section map: one 20-byte entry per output section plus a final
@@ -1646,6 +1722,9 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
     }
     let ctx = RelocCtx { lk, layout };
 
+    // Types first: the modules' symbols are rewritten with the merged indices.
+    let types = typemerge::merge(lk);
+
     // Modules: one per object file (converted in parallel), then the linker's.
     let mut modules: Vec<Module> = lk
         .files
@@ -1653,7 +1732,8 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
         .collect::<Vec<_>>()
         .into_par_iter()
         .map(|fi| {
-            build_module(&ctx, fi, layout).unwrap_or_else(|e| {
+            let map = types.maps.get(fi.index()).and_then(Option::as_ref);
+            build_module(&ctx, fi, layout, map, &types.ipi).unwrap_or_else(|e| {
                 // Bad debug info must not fail the link (link.exe: LNK4099-like warning).
                 warn(
                     &e.origin,
@@ -1747,20 +1827,28 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
             ("/LinkInfo", u32::from(stream::LINK_INFO)),
             ("/names", u32::from(stream::NAMES)),
         ],
+        types.ipi.len() > 0,
     );
+    for t in [&types.tpi, &types.ipi] {
+        len32(t.bytes.len().saturating_add(56))?; // must fit the 32-bit header fields
+    }
+    let (tpi, tpi_hash) = types.tpi.serialize(stream::TPI_HASH);
+    let (ipi, ipi_hash) = types.ipi.serialize(stream::IPI_HASH);
 
     let mut streams: Vec<Vec<u8>> = vec![Vec::new(); stream::FIRST_MODULE as usize];
     streams[stream::OLD_DIRECTORY as usize] = Vec::new();
     streams[stream::INFO as usize] = info;
-    streams[stream::TPI as usize] = empty_type_stream();
+    streams[stream::TPI as usize] = tpi;
     streams[stream::DBI as usize] = dbi;
-    streams[stream::IPI as usize] = empty_type_stream();
+    streams[stream::IPI as usize] = ipi;
     streams[stream::LINK_INFO as usize] = Vec::new();
     streams[stream::NAMES as usize] = names.serialize()?;
     streams[stream::GLOBALS as usize] = globals;
     streams[stream::PUBLICS as usize] = publics_s;
     streams[stream::SYM_RECORDS as usize] = records;
     streams[stream::SECTION_HEADERS as usize] = section_headers;
+    streams[stream::TPI_HASH as usize] = tpi_hash;
+    streams[stream::IPI_HASH as usize] = ipi_hash;
     streams.extend(modules.into_iter().map(|m| m.stream));
 
     let file = write_msf(&streams)?;
@@ -1948,6 +2036,9 @@ mod tests {
             globals: Vec::new(),
             scopes: Vec::new(),
             skip_depth: 0,
+            types: None,
+            ipi: &TypeStream::default(),
+            refs: Vec::new(),
         };
         b.add_symbols(&data, &[]);
         let s = &b.syms;
