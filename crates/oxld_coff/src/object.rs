@@ -133,7 +133,14 @@ impl<'a> ObjectFile<'a> {
         // Fields shared by both header variants.
         let (machine, num_sections, symtab_off, num_symbols, header_size, symbol_size) =
             if is_bigobj {
-                (u16_le(data, 6)?, u32_le(data, 44)?, u32_le(data, 48)?, u32_le(data, 52)?, 56, 20)
+                (
+                    u16_le(data, 6)?,
+                    u32_le(data, 44)?,
+                    u32_le(data, 48)?,
+                    u32_le(data, 52)?,
+                    56,
+                    20,
+                )
             } else {
                 let opt_header_size = u16_le(data, 16)? as usize;
                 (
@@ -190,8 +197,7 @@ impl<'a> ObjectFile<'a> {
             let mut number_of_relocations = u16_le(h, 32)? as u32;
             // More than 0xFFFF relocations: the real count is stored in the
             // `offset` field of the first relocation entry, which is a dummy.
-            if characteristics & IMAGE_SCN_LNK_NRELOC_OVFL != 0 && number_of_relocations == 0xffff
-            {
+            if characteristics & IMAGE_SCN_LNK_NRELOC_OVFL != 0 && number_of_relocations == 0xffff {
                 number_of_relocations = u32_le(data, pointer_to_relocations as usize)?;
             }
             obj.sections.push(SectionHeader {
@@ -230,11 +236,18 @@ impl<'a> ObjectFile<'a> {
         if sec.pointer_to_raw_data == 0 {
             return Ok(&[]);
         }
-        slice(self.data, sec.pointer_to_raw_data as usize, sec.size_of_raw_data as usize)
+        slice(
+            self.data,
+            sec.pointer_to_raw_data as usize,
+            sec.size_of_raw_data as usize,
+        )
     }
 
     /// Iterates over the relocations of a section.
-    pub fn relocations(&self, sec: &SectionHeader<'a>) -> Result<impl Iterator<Item = Relocation> + 'a> {
+    pub fn relocations(
+        &self,
+        sec: &SectionHeader<'a>,
+    ) -> Result<impl Iterator<Item = Relocation> + 'a> {
         let mut off = sec.pointer_to_relocations as usize;
         let mut count = sec.number_of_relocations as usize;
         if sec.characteristics & IMAGE_SCN_LNK_NRELOC_OVFL != 0 && count >= 0xffff {
@@ -254,7 +267,11 @@ impl<'a> ObjectFile<'a> {
 
     fn record(&self, index: u32) -> Result<&'a [u8]> {
         // checked: `index` may come from a relocation or aux record (file-derived).
-        slice(self.symtab, mul(index as usize, self.symbol_size)?, self.symbol_size)
+        slice(
+            self.symtab,
+            mul(index as usize, self.symbol_size)?,
+            self.symbol_size,
+        )
     }
 
     /// Reads the symbol record at `index` (must not be an aux record index).
@@ -314,7 +331,11 @@ impl<'a> ObjectFile<'a> {
             return Ok(None);
         }
         // checked: `index + 1` of the last record (u32::MAX) must not wrap to record 0.
-        let a = self.record(sym.index.checked_add(1).ok_or_else(|| crate::ParseError("aux index overflow".into()))?)?;
+        let a = self.record(
+            sym.index
+                .checked_add(1)
+                .ok_or_else(|| crate::ParseError("aux index overflow".into()))?,
+        )?;
         let mut number = u16_le(a, 12)? as u32;
         if self.symbol_size == 20 {
             number |= (u16_le(a, 16)? as u32) << 16;
@@ -334,7 +355,14 @@ impl<'a> ObjectFile<'a> {
             parse_bail!("weak external {} has no aux record", sym.name);
         }
         // checked: `index + 1` of the last record (u32::MAX) must not wrap to record 0.
-        let a = self.record(sym.index.checked_add(1).ok_or_else(|| crate::ParseError("aux index overflow".into()))?)?;
-        Ok(WeakExternalAux { tag_index: u32_le(a, 0)?, characteristics: u32_le(a, 4)? })
+        let a = self.record(
+            sym.index
+                .checked_add(1)
+                .ok_or_else(|| crate::ParseError("aux index overflow".into()))?,
+        )?;
+        Ok(WeakExternalAux {
+            tag_index: u32_le(a, 0)?,
+            characteristics: u32_le(a, 4)?,
+        })
     }
 }

@@ -23,8 +23,16 @@ pub struct Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let severity = if (1000..2000).contains(&self.code) { "fatal error" } else { "error" };
-        write!(f, "{} : {severity} LNK{}: {}", self.origin, self.code, self.message)
+        let severity = if (1000..2000).contains(&self.code) {
+            "fatal error"
+        } else {
+            "error"
+        };
+        write!(
+            f,
+            "{} : {severity} LNK{}: {}",
+            self.origin, self.code, self.message
+        )
     }
 }
 

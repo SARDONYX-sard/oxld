@@ -20,7 +20,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{Config, Directives, normalize_lib_name};
 use crate::error::{Error, Result, warn};
-use crate::symtab::{FileId, ImportId, NONE, SymId, SymKind, SymbolTable, leak};
+use crate::ids::{ArchiveId, ChunkId, FileId, ImportId, IndexVec, SectionNumber, SymId};
+use crate::symtab::{SymKind, SymbolTable, leak};
 use crate::{bail, err};
 
 /// One section of an input object, as the linker sees it.
@@ -36,8 +37,8 @@ pub struct InputSection {
     pub align: u32,
     /// `false` if discarded (e.g. a duplicate COMDAT or `.drectve`).
     pub live: bool,
-    /// Chunk ID assigned by layout, or [`NONE`].
-    pub chunk: u32,
+    /// Chunk assigned by layout, or `ChunkId::NONE`.
+    pub chunk: ChunkId,
 }
 
 /// How a symbol-table index of an object file resolves.
@@ -45,8 +46,8 @@ pub struct InputSection {
 pub enum ObjSym {
     /// Not a symbol a relocation can point to (aux record, `.file`, ...).
     None,
-    /// File-local symbol: section (1-based) + offset. e.g. a C `static` variable or `$LN5` label.
-    Local { section: u32, value: u32 },
+    /// File-local symbol: section + byte offset. e.g. a C `static` variable or `$LN5` label.
+    Local { section: SectionNumber, value: u32 },
     /// File-local absolute value.
     Abs(u32),
     /// External: look it up in the global symbol table.
@@ -74,6 +75,10 @@ pub struct Import {
     pub name: Option<&'static str>,
     /// Ordinal (if `name` is `None`) or a hint (index guess into the DLL's name table).
     pub ordinal_or_hint: u16,
+    /// Code/data/const. Not needed for the import tables themselves (the
+    /// thunk decision is made when loading), but kept for diagnostics and
+    /// future delay-load support.
+    #[expect(dead_code, reason = "kept for diagnostics / delay-load")]
     pub kind: ImportKind,
     /// The `__imp_X` symbol.
     pub imp_sym: SymId,
@@ -91,8 +96,8 @@ struct ArchiveFile {
 pub struct Linker {
     pub config: Config,
     pub machine: Machine,
-    pub files: Vec<ObjFile>,
-    pub imports: Vec<Import>,
+    pub files: IndexVec<FileId, ObjFile>,
+    pub imports: IndexVec<ImportId, Import>,
     pub symtab: SymbolTable,
     /// Symbols that must be resolved regardless of references: entry point, `/INCLUDE`.
     pub roots: Vec<SymId>,
@@ -101,8 +106,9 @@ pub struct Linker {
     /// `__ImageBase` etc.; set by [`Linker::define_linker_symbols`].
     pub entry: Option<SymId>,
 
-    archives: Vec<ArchiveFile>,
-    queue: VecDeque<(u32, u32)>,
+    archives: IndexVec<ArchiveId, ArchiveFile>,
+    /// Archive members waiting to be loaded: (archive, member header offset).
+    queue: VecDeque<(ArchiveId, u32)>,
     /// Normalized names of libraries already added (to avoid adding twice).
     added_libs: FxHashSet<String>,
     /// Default libraries requested by `.drectve`, not yet added.
@@ -114,7 +120,14 @@ pub struct Linker {
 
 /// Memory-maps a file and leaks the mapping (see [`leak`] for why).
 pub fn read_file(path: &Path) -> Result<&'static [u8]> {
-    let open_err = |e: std::io::Error| err!("LINK", 1181, "cannot open input file '{}': {e}", path.display());
+    let open_err = |e: std::io::Error| {
+        err!(
+            "LINK",
+            1181,
+            "cannot open input file '{}': {e}",
+            path.display()
+        )
+    };
     let file = std::fs::File::open(path).map_err(open_err)?;
     let len = file.metadata().map_err(open_err)?.len();
     if len == 0 {
@@ -131,13 +144,13 @@ impl Linker {
         Self {
             machine: config.machine.unwrap_or(Machine::Unknown),
             config,
-            files: Vec::new(),
-            imports: Vec::new(),
+            files: IndexVec::new(),
+            imports: IndexVec::new(),
             symtab: SymbolTable::default(),
             roots: Vec::new(),
             merges,
             entry: None,
-            archives: Vec::new(),
+            archives: IndexVec::new(),
             queue: VecDeque::new(),
             added_libs: FxHashSet::default(),
             pending_default_libs: Vec::new(),
@@ -188,8 +201,14 @@ impl Linker {
 
     /// Adds a command-line input file.
     pub fn add_input(&mut self, path: &Path) -> Result<()> {
-        let is_lib = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lib"));
-        let resolved = if is_lib { self.find_lib(&path.to_string_lossy()) } else { None };
+        let is_lib = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lib"));
+        let resolved = if is_lib {
+            self.find_lib(&path.to_string_lossy())
+        } else {
+            None
+        };
         let path = match resolved {
             Some(p) => p,
             None if path.extension().is_none() => path.with_extension("obj"),
@@ -204,36 +223,54 @@ impl Linker {
         if import::is_import_object(data) {
             return self.add_import(&display, data);
         }
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("res")) {
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("res"))
+        {
             bail!(display, 1107, "resource files (.res) are not supported yet");
         }
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("def")) {
-            bail!(display, 1107, "module-definition files (.def) are not supported yet");
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("def"))
+        {
+            bail!(
+                display,
+                1107,
+                "module-definition files (.def) are not supported yet"
+            );
         }
         self.add_object(display, data)
     }
 
     /// Registers the archive's symbol index as lazy symbols.
     fn add_archive(&mut self, path: PathBuf, data: &'static [u8]) -> Result<()> {
-        let ar = Archive::parse(data).map_err(|e| err!(path.display(), 1107, "invalid or corrupt file: {e}"))?;
-        let archive_id = self.archives.len() as u32;
+        let ar = Archive::parse(data)
+            .map_err(|e| err!(path.display(), 1107, "invalid or corrupt file: {e}"))?;
+        let archive_id = self.archives.next_id();
         for &(name, member) in &ar.symbols {
             let (id, new) = self.symtab.intern(name);
             let sym = self.symtab.get_mut(id);
             if new {
-                sym.kind = SymKind::Lazy { archive: archive_id, member };
+                sym.kind = SymKind::Lazy {
+                    archive: archive_id,
+                    member,
+                };
             } else if sym.kind == SymKind::Undefined {
                 // Someone already needs this symbol: load the member now.
                 self.queue.push_back((archive_id, member));
             }
         }
-        self.archives.push(ArchiveFile { path, ar, loaded: FxHashSet::default() });
+        self.archives.push(ArchiveFile {
+            path,
+            ar,
+            loaded: FxHashSet::default(),
+        });
         Ok(())
     }
 
     /// Loads one archive member (an object or an import object).
-    fn load_member(&mut self, archive_id: u32, member_off: u32) -> Result<()> {
-        let ar = &mut self.archives[archive_id as usize];
+    fn load_member(&mut self, archive_id: ArchiveId, member_off: u32) -> Result<()> {
+        let ar = &mut self.archives[archive_id];
         if !ar.loaded.insert(member_off) {
             return Ok(());
         }
@@ -265,7 +302,10 @@ impl Linker {
             SymKind::Undefined
             | SymKind::Lazy { .. }
             | SymKind::Common { .. }
-            | SymKind::Absolute { linker_defined: true, .. } => sym.kind = kind,
+            | SymKind::Absolute {
+                linker_defined: true,
+                ..
+            } => sym.kind = kind,
             SymKind::Defined { comdat: true, .. }
                 if matches!(kind, SymKind::Defined { comdat: true, .. }) => {}
             _ => {
@@ -282,20 +322,29 @@ impl Linker {
 
     /// Adds a short import object (member of an import library).
     fn add_import(&mut self, display: &str, data: &'static [u8]) -> Result<()> {
-        let imp = ImportObject::parse(data).map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+        let imp = ImportObject::parse(data)
+            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
         self.check_machine(display, imp.machine)?;
 
-        let import_id = self.imports.len() as ImportId;
+        let import_id = self.imports.next_id();
         // `__imp_ExitProcess` -> IAT slot.
-        let (imp_sym, _) = self.symtab.intern(leak(format!("__imp_{}", imp.symbol_name)));
-        if matches!(self.symtab.get(imp_sym).kind, SymKind::Undefined | SymKind::Lazy { .. }) {
+        let (imp_sym, _) = self
+            .symtab
+            .intern(leak(format!("__imp_{}", imp.symbol_name)));
+        if matches!(
+            self.symtab.get(imp_sym).kind,
+            SymKind::Undefined | SymKind::Lazy { .. }
+        ) {
             self.symtab.get_mut(imp_sym).kind = SymKind::Import(import_id);
         }
         // `ExitProcess` -> `jmp [__imp_ExitProcess]` thunk (functions only).
         let mut thunk_sym = None;
         if imp.kind == ImportKind::Code {
             let (id, _) = self.symtab.intern(imp.symbol_name);
-            if matches!(self.symtab.get(id).kind, SymKind::Undefined | SymKind::Lazy { .. }) {
+            if matches!(
+                self.symtab.get(id).kind,
+                SymKind::Undefined | SymKind::Lazy { .. }
+            ) {
                 self.symtab.get_mut(id).kind = SymKind::Thunk(import_id);
                 thunk_sym = Some(id);
             }
@@ -317,7 +366,12 @@ impl Linker {
         }
         if self.machine == Machine::Unknown {
             if m != Machine::Amd64 {
-                bail!(display, 1112, "machine type {} is not supported yet (only X64)", m.name());
+                bail!(
+                    display,
+                    1112,
+                    "machine type {} is not supported yet (only X64)",
+                    m.name()
+                );
             }
             self.machine = m;
         } else if self.machine != m {
@@ -334,9 +388,10 @@ impl Linker {
 
     /// Adds an object file: sections, COMDAT decisions, symbols, directives.
     fn add_object(&mut self, name: String, data: &'static [u8]) -> Result<()> {
-        let obj = ObjectFile::parse(data).map_err(|e| err!(name, 1107, "invalid or corrupt file: {e}"))?;
+        let obj = ObjectFile::parse(data)
+            .map_err(|e| err!(name, 1107, "invalid or corrupt file: {e}"))?;
         self.check_machine(&name, obj.machine)?;
-        let file_id = self.files.len() as FileId;
+        let file_id = self.files.next_id();
         let corrupt = |e: oxld_coff::ParseError| err!(name, 1107, "invalid or corrupt file: {e}");
 
         // --- Sections -------------------------------------------------------
@@ -356,7 +411,7 @@ impl Linker {
                 characteristics: h.characteristics,
                 align: section_alignment(h.characteristics),
                 live: !discard,
-                chunk: NONE,
+                chunk: ChunkId::NONE,
             });
         }
 
@@ -405,17 +460,29 @@ impl Linker {
             comdat_leader_of.insert(s.index, sec);
             let (id, _) = self.symtab.intern(s.name);
             match self.symtab.get(id).kind {
-                SymKind::Defined { .. } | SymKind::Absolute { linker_defined: false, .. } => {
+                SymKind::Defined { .. }
+                | SymKind::Absolute {
+                    linker_defined: false,
+                    ..
+                } => {
                     if sel == comdat_select::NODUPLICATES {
-                        self.errors.push(err!(name, 2005, "{} already defined in another object", s.name));
+                        self.errors.push(err!(
+                            name,
+                            2005,
+                            "{} already defined in another object",
+                            s.name
+                        ));
                     }
                     // Another object already provided this COMDAT: drop our copy.
                     sections[sec].live = false;
                 }
                 _ => {
-                    self.symtab.get_mut(id).kind =
-                        SymKind::Defined { file: file_id, section: (sec as u32).wrapping_add(1), value: s.value, comdat: true };
-                    // ^ `sec < nsec <= u32::MAX` (section count is u32), so `+ 1` fits.
+                    self.symtab.get_mut(id).kind = SymKind::Defined {
+                        file: file_id,
+                        section: SectionNumber::from_index(sec),
+                        value: s.value,
+                        comdat: true,
+                    };
                 }
             }
         }
@@ -434,7 +501,9 @@ impl Linker {
             let idx = |p: usize| p.checked_sub(1).filter(|&i| i < nsec);
             for _ in 0..16 {
                 match idx(parent) {
-                    Some(i) if selection[i] == comdat_select::ASSOCIATIVE => parent = assoc[i] as usize,
+                    Some(i) if selection[i] == comdat_select::ASSOCIATIVE => {
+                        parent = assoc[i] as usize
+                    }
                     _ => break,
                 }
             }
@@ -453,11 +522,18 @@ impl Linker {
                     obj_syms[idx] = ObjSym::Global(id);
                     // `n > 0` by the match guard: no wrap.
                     let sec = (n as usize).wrapping_sub(1);
-                    if comdat_leader_of.contains_key(&s.index) || sec >= nsec || !sections[sec].live {
+                    if comdat_leader_of.contains_key(&s.index) || sec >= nsec || !sections[sec].live
+                    {
                         continue;
                     }
                     let comdat = sections[sec].characteristics & IMAGE_SCN_LNK_COMDAT != 0;
-                    let kind = SymKind::Defined { file: file_id, section: n as u32, value: s.value, comdat };
+                    // `n > 0` (match guard), so the `as u32` cast is exact.
+                    let kind = SymKind::Defined {
+                        file: file_id,
+                        section: SectionNumber(n as u32),
+                        value: s.value,
+                        comdat,
+                    };
                     self.define(id, kind, &name);
                 }
                 (sym_class::EXTERNAL, 0) => {
@@ -468,10 +544,16 @@ impl Linker {
                         let sym = self.symtab.get_mut(id);
                         match sym.kind {
                             SymKind::Undefined | SymKind::Lazy { .. } => {
-                                sym.kind = SymKind::Common { file: file_id, size: s.value }
+                                sym.kind = SymKind::Common {
+                                    file: file_id,
+                                    size: s.value,
+                                }
                             }
                             SymKind::Common { size, .. } if size < s.value => {
-                                sym.kind = SymKind::Common { file: file_id, size: s.value }
+                                sym.kind = SymKind::Common {
+                                    file: file_id,
+                                    size: s.value,
+                                }
                             }
                             _ => {}
                         }
@@ -482,7 +564,10 @@ impl Linker {
                 (sym_class::EXTERNAL, IMAGE_SYM_ABSOLUTE) => {
                     let (id, _) = self.symtab.intern(s.name);
                     obj_syms[idx] = ObjSym::Global(id);
-                    let kind = SymKind::Absolute { value: s.value as u64, linker_defined: false };
+                    let kind = SymKind::Absolute {
+                        value: s.value as u64,
+                        linker_defined: false,
+                    };
                     self.define(id, kind, &name);
                 }
                 (sym_class::WEAK_EXTERNAL, _) => {
@@ -497,14 +582,23 @@ impl Linker {
                     }
                 }
                 (sym_class::STATIC | sym_class::LABEL, n) if n > 0 => {
-                    obj_syms[idx] = ObjSym::Local { section: n as u32, value: s.value };
+                    // `n > 0` (match guard), so the `as u32` cast is exact.
+                    obj_syms[idx] = ObjSym::Local {
+                        section: SectionNumber(n as u32),
+                        value: s.value,
+                    };
                 }
                 (sym_class::STATIC, IMAGE_SYM_ABSOLUTE) => obj_syms[idx] = ObjSym::Abs(s.value),
                 _ => {}
             }
         }
 
-        self.files.push(ObjFile { name: name.clone(), obj, sections, syms: obj_syms });
+        self.files.push(ObjFile {
+            name: name.clone(),
+            obj,
+            sections,
+            syms: obj_syms,
+        });
 
         if let Some(d) = directives {
             let text = crate::cmdline::decode_text(d);
@@ -543,7 +637,8 @@ impl Linker {
                 ),
                 Some(_) => {}
                 None => {
-                    self.fail_if_mismatch.insert(key, (value, origin.to_string()));
+                    self.fail_if_mismatch
+                        .insert(key, (value, origin.to_string()));
                 }
             }
         }
@@ -552,7 +647,11 @@ impl Linker {
 
     fn request_default_lib(&mut self, lib: String) {
         let norm = normalize_lib_name(&lib);
-        if !self.added_libs.contains(&norm) && !self.pending_default_libs.iter().any(|l| normalize_lib_name(l) == norm)
+        if !self.added_libs.contains(&norm)
+            && !self
+                .pending_default_libs
+                .iter()
+                .any(|l| normalize_lib_name(l) == norm)
         {
             self.pending_default_libs.push(lib);
         }
@@ -594,7 +693,10 @@ impl Linker {
 
     fn is_defined(&self, name: &str) -> bool {
         self.symtab.find(name).is_some_and(|id| {
-            !matches!(self.symtab.get(id).kind, SymKind::Undefined | SymKind::Lazy { .. })
+            !matches!(
+                self.symtab.get(id).kind,
+                SymKind::Undefined | SymKind::Lazy { .. }
+            )
         })
     }
 
@@ -622,7 +724,9 @@ impl Linker {
             Some(e) => e.clone(),
             None if self.config.dll => "_DllMainCRTStartup".into(),
             None => match self.config.subsystem {
-                Some(Subsystem::WindowsGui) if self.is_defined("wWinMain") => "wWinMainCRTStartup".into(),
+                Some(Subsystem::WindowsGui) if self.is_defined("wWinMain") => {
+                    "wWinMainCRTStartup".into()
+                }
                 Some(Subsystem::WindowsGui) => "WinMainCRTStartup".into(),
                 _ if self.is_defined("wmain") => "wmainCRTStartup".into(),
                 _ => "mainCRTStartup".into(),
@@ -646,7 +750,10 @@ impl Linker {
     /// Control Flow Guard the linker defines it as 0.
     pub fn define_linker_symbols(&mut self) {
         let (id, _) = self.symtab.intern("__ImageBase");
-        if matches!(self.symtab.get(id).kind, SymKind::Undefined | SymKind::Lazy { .. }) {
+        if matches!(
+            self.symtab.get(id).kind,
+            SymKind::Undefined | SymKind::Lazy { .. }
+        ) {
             self.symtab.get_mut(id).kind = SymKind::ImageBase;
         }
         for name in [
@@ -663,8 +770,14 @@ impl Linker {
             "__dynamic_value_reloc_table",
         ] {
             let (id, _) = self.symtab.intern(name);
-            if matches!(self.symtab.get(id).kind, SymKind::Undefined | SymKind::Lazy { .. }) {
-                self.symtab.get_mut(id).kind = SymKind::Absolute { value: 0, linker_defined: true };
+            if matches!(
+                self.symtab.get(id).kind,
+                SymKind::Undefined | SymKind::Lazy { .. }
+            ) {
+                self.symtab.get_mut(id).kind = SymKind::Absolute {
+                    value: 0,
+                    linker_defined: true,
+                };
             }
         }
     }
@@ -696,7 +809,7 @@ impl Linker {
             // Weak externals / alternate names whose target is still lazy:
             // load the target's member now.
             let mut progress = false;
-            for i in 0..self.symtab.syms.len() as SymId {
+            for i in self.symtab.syms.indices() {
                 let s = self.symtab.get(i);
                 if s.kind != SymKind::Undefined {
                     continue;
@@ -721,5 +834,8 @@ impl Linker {
 /// - `.gfids$y` etc.: Control Flow Guard tables, consumed by the linker with `/GUARD:CF`.
 fn is_discarded_section_name(name: &str) -> bool {
     name.starts_with(".debug$")
-        || matches!(name, ".gfids$y" | ".giats$y" | ".gljmp$y" | ".gehcont$y" | ".sxdata" | ".llvm_addrsig")
+        || matches!(
+            name,
+            ".gfids$y" | ".giats$y" | ".gljmp$y" | ".gehcont$y" | ".sxdata" | ".llvm_addrsig"
+        )
 }

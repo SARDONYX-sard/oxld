@@ -19,6 +19,7 @@
 mod cmdline;
 mod config;
 mod error;
+mod ids;
 mod imports;
 mod layout;
 mod resolve;
@@ -54,20 +55,31 @@ struct Timer {
 impl Timer {
     fn new(enabled: bool) -> Self {
         let now = Instant::now();
-        Self { enabled, start: now, last: now }
+        Self {
+            enabled,
+            start: now,
+            last: now,
+        }
     }
 
     fn phase(&mut self, name: &str) {
         if self.enabled {
             let now = Instant::now();
-            eprintln!("oxld: {name:<12} {:>8.3} ms", (now - self.last).as_secs_f64() * 1e3);
+            eprintln!(
+                "oxld: {name:<12} {:>8.3} ms",
+                (now - self.last).as_secs_f64() * 1e3
+            );
             self.last = now;
         }
     }
 
     fn total(&self) {
         if self.enabled {
-            eprintln!("oxld: {:<12} {:>8.3} ms", "total", self.start.elapsed().as_secs_f64() * 1e3);
+            eprintln!(
+                "oxld: {:<12} {:>8.3} ms",
+                "total",
+                self.start.elapsed().as_secs_f64() * 1e3
+            );
         }
     }
 }
@@ -116,6 +128,11 @@ fn run(args: Vec<String>) -> Result<()> {
 /// Default `/OUT`: first input's stem + `.exe` / `.dll`.
 /// e.g. `link foo.obj bar.obj` => `foo.exe`.
 fn default_output(lk: &Linker) -> PathBuf {
-    let first = lk.config.inputs.first().cloned().unwrap_or_else(|| PathBuf::from("a"));
+    let first = lk
+        .config
+        .inputs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("a"));
     first.with_extension(if lk.config.dll { "dll" } else { "exe" })
 }

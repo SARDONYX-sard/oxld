@@ -10,7 +10,11 @@ use crate::{ParseError, Result};
 pub fn slice(data: &[u8], off: usize, len: usize) -> Result<&[u8]> {
     off.checked_add(len)
         .and_then(|end| data.get(off..end))
-        .ok_or_else(|| ParseError(format!("out of bounds read: offset {off:#x}, length {len:#x}")))
+        .ok_or_else(|| {
+            ParseError(format!(
+                "out of bounds read: offset {off:#x}, length {len:#x}"
+            ))
+        })
 }
 
 macro_rules! read_le {

@@ -37,8 +37,13 @@
 
 use oxld_coff::bytes::{put_u32, put_u64};
 
+use crate::ids::{ImportId, IndexVec, SymId};
 use crate::resolve::Linker;
-use crate::symtab::{ImportId, NONE, SymKind};
+use crate::symtab::SymKind;
+
+/// "No offset" marker for per-import offset tables (offsets are not IDs, so
+/// they do not get a newtype; `u32::MAX` can never be a valid in-chunk offset).
+pub const NO_OFFSET: u32 = u32::MAX;
 
 /// Size of one IAT/ILT entry on 64-bit targets.
 const PTR: u32 = 8;
@@ -59,10 +64,10 @@ pub struct ImportTables {
     /// Offset/size of the Import Directory Table (for the IMPORT data directory).
     pub idt_off: u32,
     pub idt_size: u32,
-    /// Per import: offset of its IAT slot, or [`NONE`] if unused.
-    pub iat_slot: Vec<u32>,
-    /// Per import: offset of its thunk within the thunk chunk, or [`NONE`].
-    pub thunk_off: Vec<u32>,
+    /// Per import: offset of its IAT slot in the `.idata` chunk, or [`NO_OFFSET`] if unused.
+    pub iat_slot: IndexVec<ImportId, u32>,
+    /// Per import: offset of its thunk within the thunk chunk, or [`NO_OFFSET`].
+    pub thunk_off: IndexVec<ImportId, u32>,
     /// Total size of the thunk chunk.
     pub thunks_size: u32,
 }
@@ -75,7 +80,7 @@ pub struct DllImports {
     ilt_off: u32,
     iat_off: u32,
     name_off: u32,
-    /// Offset of each import's hint/name entry (parallel to `imports`), NONE for ordinals.
+    /// Offset of each import's hint/name entry (parallel to `imports`), [`NO_OFFSET`] for ordinals.
     hint_name_off: Vec<u32>,
 }
 
@@ -83,30 +88,40 @@ impl ImportTables {
     /// Groups the *used* imports by DLL and computes the table layout.
     ///
     /// `referenced[sym]` says whether a symbol is the target of some relocation.
-    pub fn build(lk: &Linker, referenced: &[bool]) -> Self {
+    pub fn build(lk: &Linker, referenced: &IndexVec<SymId, bool>) -> Self {
         let n = lk.imports.len();
-        let mut t = Self { iat_slot: vec![NONE; n], thunk_off: vec![NONE; n], ..Self::default() };
+        let mut t = Self {
+            iat_slot: IndexVec::from_vec(vec![NO_OFFSET; n]),
+            thunk_off: IndexVec::from_vec(vec![NO_OFFSET; n]),
+            ..Self::default()
+        };
 
         // Which imports are used, and does each need a thunk?
-        let is_ref = |id: u32| referenced.get(id as usize).copied().unwrap_or(false);
-        for (i, imp) in lk.imports.iter().enumerate() {
-            let i = i as ImportId;
+        let is_ref = |id: SymId| referenced.get(id).copied().unwrap_or(false);
+        for (i, imp) in lk.imports.iter_enumerated() {
             // The symbol table may have been resolved to something else (e.g. a
             // later object defined the same name); only count it if it still
             // points at this import.
-            let imp_used = is_ref(imp.imp_sym) && lk.symtab.get(imp.imp_sym).kind == SymKind::Import(i);
-            let thunk_used = imp.thunk_sym.is_some_and(|s| is_ref(s) && lk.symtab.get(s).kind == SymKind::Thunk(i));
+            let imp_used =
+                is_ref(imp.imp_sym) && lk.symtab.get(imp.imp_sym).kind == SymKind::Import(i);
+            let thunk_used = imp
+                .thunk_sym
+                .is_some_and(|s| is_ref(s) && lk.symtab.get(s).kind == SymKind::Thunk(i));
             if !imp_used && !thunk_used {
                 continue;
             }
             if thunk_used {
-                t.thunk_off[i as usize] = t.thunks_size;
+                t.thunk_off[i] = t.thunks_size;
                 // Cannot overflow in practice: 2^29 thunks would be needed;
                 // `saturating_add` keeps a hypothetical overflow from wrapping to a small offset.
                 t.thunks_size = t.thunks_size.saturating_add(THUNK_SIZE);
             }
             // Group by DLL name, case-insensitively (`kernel32.dll` == `KERNEL32.dll`).
-            match t.dlls.iter_mut().find(|d| d.name.eq_ignore_ascii_case(imp.dll)) {
+            match t
+                .dlls
+                .iter_mut()
+                .find(|d| d.name.eq_ignore_ascii_case(imp.dll))
+            {
                 Some(d) => d.imports.push(i),
                 None => t.dlls.push(DllImports {
                     name: imp.dll,
@@ -139,7 +154,9 @@ impl ImportTables {
         t.iat_size = off.saturating_sub(t.iat_off);
 
         t.idt_off = off;
-        t.idt_size = (t.dlls.len() as u32).saturating_add(1).saturating_mul(IDT_ENTRY);
+        t.idt_size = (t.dlls.len() as u32)
+            .saturating_add(1)
+            .saturating_mul(IDT_ENTRY);
         off = off.saturating_add(t.idt_size);
 
         for d in &mut t.dlls {
@@ -150,13 +167,13 @@ impl ImportTables {
         // Hint/Name entries: u16 hint + name + NUL, padded to an even size.
         for d in &mut t.dlls {
             for &i in &d.imports {
-                match lk.imports[i as usize].name {
+                match lk.imports[i].name {
                     Some(name) => {
                         d.hint_name_off.push(off);
                         let len = 2u32.saturating_add(name.len() as u32).saturating_add(1);
                         off = off.saturating_add(len.saturating_add(len & 1));
                     }
-                    None => d.hint_name_off.push(NONE),
+                    None => d.hint_name_off.push(NO_OFFSET),
                 }
             }
         }
@@ -170,7 +187,7 @@ impl ImportTables {
         for d in &t.dlls {
             for (k, &i) in d.imports.iter().enumerate() {
                 // `k < imports.len()`, and the IAT layout above fit in u32, so no overflow.
-                t.iat_slot[i as usize] = d.iat_off.wrapping_add((k as u32).wrapping_mul(PTR));
+                t.iat_slot[i] = d.iat_off.wrapping_add((k as u32).wrapping_mul(PTR));
             }
         }
         t
@@ -184,7 +201,9 @@ impl ImportTables {
             // Import Directory Table entry.
             // Offsets were laid out by `build` to fit in `size`, so `wrapping_*` never wraps.
             // Field offsets are then constants inside a 20-byte sub-slice (no arithmetic).
-            let e = self.idt_off.wrapping_add((k as u32).wrapping_mul(IDT_ENTRY)) as usize;
+            let e = self
+                .idt_off
+                .wrapping_add((k as u32).wrapping_mul(IDT_ENTRY)) as usize;
             let ent = &mut buf[e..][..IDT_ENTRY as usize];
             put_u32(ent, 0, at(d.ilt_off)); // OriginalFirstThunk
             put_u32(ent, 4, 0); // TimeDateStamp (0 = not bound)
@@ -193,9 +212,9 @@ impl ImportTables {
             put_u32(ent, 16, at(d.iat_off)); // FirstThunk
 
             for (j, &i) in d.imports.iter().enumerate() {
-                let imp = &lk.imports[i as usize];
+                let imp = &lk.imports[i];
                 let entry: u64 = match d.hint_name_off[j] {
-                    NONE => (1u64 << 63) | imp.ordinal_or_hint as u64, // import by ordinal
+                    NO_OFFSET => (1u64 << 63) | imp.ordinal_or_hint as u64, // import by ordinal
                     hn => {
                         let name = imp.name.unwrap_or_default().as_bytes();
                         let (hint, rest) = buf[hn as usize..].split_at_mut(2);
@@ -220,8 +239,8 @@ impl ImportTables {
     /// `disp32 = IAT slot RVA - (thunk RVA + 6)` (RIP points past the 6-byte instruction).
     pub fn write_thunks(&self, buf: &mut [u8], thunks_rva: u32, idata_rva: u32) {
         buf.fill(0xcc); // int3 padding
-        for (i, &off) in self.thunk_off.iter().enumerate() {
-            if off == NONE {
+        for (i, &off) in self.thunk_off.iter_enumerated() {
+            if off == NO_OFFSET {
                 continue;
             }
             let slot_rva = idata_rva.wrapping_add(self.iat_slot[i]);

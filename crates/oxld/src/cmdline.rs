@@ -51,7 +51,10 @@ fn expand_into(args: Vec<String>, out: &mut Vec<String>, depth: u32) -> Result<(
 /// UTF-8 (optionally with BOM) or the ANSI code page (approximated as UTF-8 here).
 pub fn decode_text(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
-        let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
         return String::from_utf16_lossy(&units);
     }
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
@@ -126,7 +129,10 @@ mod tests {
 
     #[test]
     fn tokenize_windows_rules() {
-        assert_eq!(tokenize(r#"a.obj  /OUT:"my app.exe""#), ["a.obj", "/OUT:my app.exe"]);
+        assert_eq!(
+            tokenize(r#"a.obj  /OUT:"my app.exe""#),
+            ["a.obj", "/OUT:my app.exe"]
+        );
         assert_eq!(tokenize(r#"C:\dir\a.obj"#), [r"C:\dir\a.obj"]);
         assert_eq!(tokenize(r#""a\"b" c\\"d e""#), [r#"a"b"#, r"c\d e"]);
         assert_eq!(tokenize("  \n "), Vec::<String>::new());

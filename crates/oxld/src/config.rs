@@ -302,8 +302,16 @@ pub fn split_option(arg: &str) -> Option<(String, Option<&str>)> {
 ///
 /// e.g. `"LIBCMT"`, `"libcmt.lib"`, `"C:\\x\\LibCmt.Lib"` => `"libcmt.lib"`.
 pub fn normalize_lib_name(name: &str) -> String {
-    let file = name.rsplit(['\\', '/']).next().unwrap_or(name).to_ascii_lowercase();
-    if file.contains('.') { file } else { file + ".lib" }
+    let file = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    if file.contains('.') {
+        file
+    } else {
+        file + ".lib"
+    }
 }
 
 /// Parses an integer in link.exe syntax: decimal or `0x` hex.
@@ -324,7 +332,11 @@ fn parse_size_pair(opt: &str, v: &str, default_commit: u64) -> Result<(u64, u64)
     let commit = it.next().map(parse_int).unwrap_or(Some(default_commit));
     match (reserve, commit) {
         (Some(r), Some(c)) => Ok((r, c)),
-        _ => bail!("LINK", 1147, "invalid number specified with option '/{opt}:{v}'"),
+        _ => bail!(
+            "LINK",
+            1147,
+            "invalid number specified with option '/{opt}:{v}'"
+        ),
     }
 }
 
@@ -345,7 +357,11 @@ fn parse_subsystem(v: &str) -> Result<(Subsystem, Option<(u16, u16)>)> {
         "efi_runtime_driver" => Subsystem::EfiRuntimeDriver,
         "windowsce" => Subsystem::WindowsCeGui,
         "boot_application" => Subsystem::BootApplication,
-        _ => bail!("LINK", 1246, "'/SUBSYSTEM:{v}' not compatible with '/MACHINE:X64'"),
+        _ => bail!(
+            "LINK",
+            1246,
+            "'/SUBSYSTEM:{v}' not compatible with '/MACHINE:X64'"
+        ),
     };
     let ver = match ver {
         None => None,
@@ -426,27 +442,65 @@ impl Config {
                     None => c.no_default_libs_all = true,
                 },
                 "include" => c.includes.push(req()?.to_string()),
-                "alternatename" => c.alternate_names.push(parse_pair("/ALTERNATENAME", req()?)?),
+                "alternatename" => c
+                    .alternate_names
+                    .push(parse_pair("/ALTERNATENAME", req()?)?),
                 "merge" => c.merges.push(parse_pair("/MERGE", req()?)?),
                 "force" => c.force = true,
                 "verbose" => c.verbose = true,
                 "time" | "time+" => c.time = true,
                 "brepro" => c.brepro = true,
                 // Accepted and intentionally ignored (no effect on a basic link yet).
-                "nologo" | "incremental" | "errorreport" | "manifest" | "manifestfile"
-                | "manifestuac" | "manifestdependency" | "manifestinput" | "allowisolation"
-                | "tlbid" | "pdb" | "pdbaltpath" | "opt" | "ltcg" | "debugtype" | "natvis"
-                | "release" | "map" | "mapinfo" | "ignore" | "guard" | "cetcompat"
-                | "functionpadmin" | "profile" | "nocoffgrpinfo" | "emittoolversioninfo"
-                | "dependentloadflag" | "osversion" | "version" | "wx" | "pdbcompress"
-                | "sourcelink" | "inferasanlibs" | "throwingnew" | "editandcontinue"
+                "nologo"
+                | "incremental"
+                | "errorreport"
+                | "manifest"
+                | "manifestfile"
+                | "manifestuac"
+                | "manifestdependency"
+                | "manifestinput"
+                | "allowisolation"
+                | "tlbid"
+                | "pdb"
+                | "pdbaltpath"
+                | "opt"
+                | "ltcg"
+                | "debugtype"
+                | "natvis"
+                | "release"
+                | "map"
+                | "mapinfo"
+                | "ignore"
+                | "guard"
+                | "cetcompat"
+                | "functionpadmin"
+                | "profile"
+                | "nocoffgrpinfo"
+                | "emittoolversioninfo"
+                | "dependentloadflag"
+                | "osversion"
+                | "version"
+                | "wx"
+                | "pdbcompress"
+                | "sourcelink"
+                | "inferasanlibs"
+                | "throwingnew"
+                | "editandcontinue"
                 | "pdbstripped" => {}
                 "debug" => {
                     if value.is_none_or(|v| !v.eq_ignore_ascii_case("none")) {
-                        warn("LINK", 4044, "/DEBUG is not supported yet; no PDB will be produced");
+                        warn(
+                            "LINK",
+                            4044,
+                            "/DEBUG is not supported yet; no PDB will be produced",
+                        );
                     }
                 }
-                _ => warn("LINK", 4044, format!("unrecognized option '{arg}'; ignored")),
+                _ => warn(
+                    "LINK",
+                    4044,
+                    format!("unrecognized option '{arg}'; ignored"),
+                ),
             }
         }
         Ok(c)
@@ -483,7 +537,11 @@ impl Directives {
         let mut d = Self::default();
         for arg in crate::cmdline::tokenize(text) {
             let Some((name, value)) = split_option(&arg) else {
-                warn(origin, 4229, format!("invalid directive '{arg}' encountered; ignored"));
+                warn(
+                    origin,
+                    4229,
+                    format!("invalid directive '{arg}' encountered; ignored"),
+                );
                 continue;
             };
             let v = value.unwrap_or("");
@@ -497,9 +555,13 @@ impl Directives {
                 // TODO: /EXPORT (needs export table support), /SECTION, /GUARDSYM.
                 "export" | "section" | "guardsym" | "manifestdependency" | "editandcontinue"
                 | "throwingnew" | "disallowlib" | "entry" | "subsystem" | "stack" | "heap"
-                | "release" | "incremental" | "opt" | "ignore" | "cetcompat"
-                | "inferasanlibs" | "dependentloadflag" => {}
-                _ => warn(origin, 4229, format!("invalid directive '{arg}' encountered; ignored")),
+                | "release" | "incremental" | "opt" | "ignore" | "cetcompat" | "inferasanlibs"
+                | "dependentloadflag" => {}
+                _ => warn(
+                    origin,
+                    4229,
+                    format!("invalid directive '{arg}' encountered; ignored"),
+                ),
             }
         }
         Ok(d)
@@ -512,7 +574,10 @@ mod tests {
 
     #[test]
     fn options() {
-        assert_eq!(split_option("-OUT:C:\\a.exe"), Some(("out".into(), Some("C:\\a.exe"))));
+        assert_eq!(
+            split_option("-OUT:C:\\a.exe"),
+            Some(("out".into(), Some("C:\\a.exe")))
+        );
         assert_eq!(split_option("/NoLogo"), Some(("nologo".into(), None)));
         assert_eq!(split_option("a.obj"), None);
         assert_eq!(normalize_lib_name("LIBCMT"), "libcmt.lib");
@@ -522,7 +587,11 @@ mod tests {
 
     #[test]
     fn directives() {
-        let d = Directives::parse("t.obj", r#"   /DEFAULTLIB:"LIBCMT" /FAILIFMISMATCH:"_MSC_VER=1900""#).unwrap();
+        let d = Directives::parse(
+            "t.obj",
+            r#"   /DEFAULTLIB:"LIBCMT" /FAILIFMISMATCH:"_MSC_VER=1900""#,
+        )
+        .unwrap();
         assert_eq!(d.default_libs, ["LIBCMT"]);
         assert_eq!(d.fail_if_mismatch, [("_MSC_VER".into(), "1900".into())]);
     }

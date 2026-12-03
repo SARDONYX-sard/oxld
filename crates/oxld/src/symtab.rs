@@ -21,23 +21,22 @@
 
 use rustc_hash::FxHashMap;
 
-/// Index of an object file in `Linker::files`.
-pub type FileId = u32;
-/// Index of a symbol in [`SymbolTable::syms`].
-pub type SymId = u32;
-/// Index of an import in `Linker::imports`.
-pub type ImportId = u32;
-
-pub const NONE: u32 = u32::MAX;
+use crate::ids::{ArchiveId, ChunkId, FileId, ImportId, IndexVec, SectionNumber, SymId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymKind {
     /// Referenced but not (yet) defined.
     Undefined,
     /// Not referenced yet; `member` (header offset) of archive `archive` defines it.
-    Lazy { archive: u32, member: u32 },
-    /// Defined in section `section` (1-based) of object `file`, at offset `value`.
-    Defined { file: FileId, section: u32, value: u32, comdat: bool },
+    /// `member` is the byte offset of the member header inside the archive file.
+    Lazy { archive: ArchiveId, member: u32 },
+    /// Defined in section `section` of object `file`, at byte offset `value` within it.
+    Defined {
+        file: FileId,
+        section: SectionNumber,
+        value: u32,
+        comdat: bool,
+    },
     /// Absolute value; not relocated. e.g. linker-defined `__guard_flags` = 0.
     Absolute { value: u64, linker_defined: bool },
     /// A "common" symbol: tentative definition of zero-initialized data of `size` bytes.
@@ -59,13 +58,13 @@ pub struct Symbol {
     /// Fallback if the symbol stays undefined: set by weak externals and `/ALTERNATENAME`.
     /// e.g. `/ALTERNATENAME:__pfnDliNotifyHook2=__pfnDliNotifyHook2Default`.
     pub alias: Option<&'static str>,
-    /// Extra per-kind data. For `Common`: the chunk allocated for it during layout.
-    pub chunk: u32,
+    /// For `Common`: the chunk allocated for it during layout; otherwise `NONE`.
+    pub chunk: ChunkId,
 }
 
 #[derive(Debug, Default)]
 pub struct SymbolTable {
-    pub syms: Vec<Symbol>,
+    pub syms: IndexVec<SymId, Symbol>,
     map: FxHashMap<&'static str, SymId>,
 }
 
@@ -76,8 +75,12 @@ impl SymbolTable {
         if let Some(&id) = self.map.get(name) {
             return (id, false);
         }
-        let id = self.syms.len() as SymId;
-        self.syms.push(Symbol { name, kind: SymKind::Undefined, alias: None, chunk: NONE });
+        let id = self.syms.push(Symbol {
+            name,
+            kind: SymKind::Undefined,
+            alias: None,
+            chunk: ChunkId::NONE,
+        });
         self.map.insert(name, id);
         (id, true)
     }
@@ -88,12 +91,12 @@ impl SymbolTable {
 
     #[inline]
     pub fn get(&self, id: SymId) -> &Symbol {
-        &self.syms[id as usize]
+        &self.syms[id]
     }
 
     #[inline]
     pub fn get_mut(&mut self, id: SymId) -> &mut Symbol {
-        &mut self.syms[id as usize]
+        &mut self.syms[id]
     }
 
     /// Follows weak/alternate-name aliases of an undefined symbol to its final target.

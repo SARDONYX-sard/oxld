@@ -110,7 +110,10 @@ impl<'a> ImportObject<'a> {
         let export_as = match name_type {
             ImportNameType::NameExportAs => {
                 // Same reasoning as for `dll_name`.
-                let off = symbol_name.len().wrapping_add(dll_name.len()).wrapping_add(2);
+                let off = symbol_name
+                    .len()
+                    .wrapping_add(dll_name.len())
+                    .wrapping_add(2);
                 Some(cstr(strings, off)?)
             }
             _ => None,

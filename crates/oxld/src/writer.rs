@@ -27,6 +27,7 @@ use oxld_coff::consts::{
 use rayon::prelude::*;
 
 use crate::error::Result;
+use crate::ids::{ChunkId, FileId};
 use crate::layout::{Addr, ChunkSource, FILE_ALIGN, Layout, SECTION_ALIGN, headers_size};
 use crate::resolve::{Linker, ObjSym};
 use crate::{bail, err};
@@ -64,9 +65,9 @@ impl RelocCtx<'_> {
     }
 
     /// Patches all relocations of one input section into `out` (the chunk's bytes).
-    fn apply(&self, file: u32, section: u32, chunk_rva: u32, out: &mut [u8]) -> Result<()> {
-        let f = &self.lk.files[file as usize];
-        let hdr = &f.obj.sections[section as usize];
+    fn apply(&self, file: FileId, index: u32, chunk_rva: u32, out: &mut [u8]) -> Result<()> {
+        let f = &self.lk.files[file];
+        let hdr = &f.obj.sections[index as usize];
         let corrupt = |e: oxld_coff::ParseError| err!(f.name, 1107, "invalid or corrupt file: {e}");
         for r in f.obj.relocations(hdr).map_err(corrupt)? {
             let width = match r.kind {
@@ -78,13 +79,26 @@ impl RelocCtx<'_> {
             // checked: `r.offset` is file-derived and must lie inside the section.
             let off = r.offset as usize;
             let Some(place) = off.checked_add(width).and_then(|end| out.get_mut(off..end)) else {
-                bail!(f.name, 1107, "relocation offset {:#x} out of range in section {}", r.offset, hdr.name);
+                bail!(
+                    f.name,
+                    1107,
+                    "relocation offset {:#x} out of range in section {}",
+                    r.offset,
+                    hdr.name
+                );
             };
             let target = match f.syms.get(r.symbol_index as usize).copied() {
-                Some(ObjSym::Local { section, value }) => self.layout.section_addr(self.lk, file, section, value),
+                Some(ObjSym::Local { section, value }) => {
+                    self.layout.section_addr(self.lk, file, section, value)
+                }
                 Some(ObjSym::Abs(v)) => Addr::Abs(v as u64),
                 Some(ObjSym::Global(id)) => self.layout.global_addr(self.lk, id),
-                _ => bail!(f.name, 1107, "relocation refers to invalid symbol index {}", r.symbol_index),
+                _ => bail!(
+                    f.name,
+                    1107,
+                    "relocation refers to invalid symbol index {}",
+                    r.symbol_index
+                ),
             };
             let s = self.va(target);
             // wrapping: `off` < section size < image size, so this is exact.
@@ -102,7 +116,11 @@ impl RelocCtx<'_> {
                     let a = u32::from_le_bytes(place[..4].try_into().unwrap()) as u64;
                     let v = s.wrapping_add(a);
                     let Ok(v) = u32::try_from(v) else {
-                        bail!(f.name, 2017, "'ADDR32' relocation to {v:#x} invalid without /LARGEADDRESSAWARE:NO");
+                        bail!(
+                            f.name,
+                            2017,
+                            "'ADDR32' relocation to {v:#x} invalid without /LARGEADDRESSAWARE:NO"
+                        );
                     };
                     place.copy_from_slice(&v.to_le_bytes());
                 }
@@ -121,7 +139,12 @@ impl RelocCtx<'_> {
                     // i128 so that no intermediate can overflow; then range-check.
                     let v = s as i128 - p as i128 - 4 - n as i128 + a as i128;
                     let Ok(v) = i32::try_from(v) else {
-                        bail!(f.name, 1248, "relocation REL32 out of range ({v:#x}) in section {}", hdr.name);
+                        bail!(
+                            f.name,
+                            1248,
+                            "relocation REL32 out of range ({v:#x}) in section {}",
+                            hdr.name
+                        );
                     };
                     place.copy_from_slice(&v.to_le_bytes());
                 }
@@ -148,7 +171,12 @@ impl RelocCtx<'_> {
                     };
                     place.copy_from_slice(&v.wrapping_add(a).to_le_bytes());
                 }
-                k => bail!(f.name, 1107, "unsupported x64 relocation type {k:#x} in section {}", hdr.name),
+                k => bail!(
+                    f.name,
+                    1107,
+                    "unsupported x64 relocation type {k:#x} in section {}",
+                    hdr.name
+                ),
             }
         }
         Ok(())
@@ -182,13 +210,19 @@ pub fn build_base_relocs(lk: &Linker, layout: &Layout) -> Result<Vec<u8>> {
     // Collect (rva, type) of every absolute-address relocation to a relocatable target.
     let per_chunk: Vec<Vec<(u32, u16)>> = layout
         .chunks
+        .as_slice()
         .par_iter()
         .map(|c| -> Result<Vec<(u32, u16)>> {
-            let ChunkSource::Section { file, section } = c.source else { return Ok(Vec::new()) };
-            let f = &lk.files[file as usize];
-            let hdr = &f.obj.sections[section as usize];
+            let ChunkSource::Section { file, index } = c.source else {
+                return Ok(Vec::new());
+            };
+            let f = &lk.files[file];
+            let hdr = &f.obj.sections[index as usize];
             let mut v = Vec::new();
-            let relocs = f.obj.relocations(hdr).map_err(|e| err!(f.name, 1107, "invalid or corrupt file: {e}"))?;
+            let relocs = f
+                .obj
+                .relocations(hdr)
+                .map_err(|e| err!(f.name, 1107, "invalid or corrupt file: {e}"))?;
             for r in relocs {
                 let ty = match r.kind {
                     amd64::ADDR64 => base_reloc::DIR64,
@@ -196,7 +230,9 @@ pub fn build_base_relocs(lk: &Linker, layout: &Layout) -> Result<Vec<u8>> {
                     _ => continue,
                 };
                 let target = match f.syms.get(r.symbol_index as usize).copied() {
-                    Some(ObjSym::Local { section, value }) => layout.section_addr(lk, file, section, value),
+                    Some(ObjSym::Local { section, value }) => {
+                        layout.section_addr(lk, file, section, value)
+                    }
                     Some(ObjSym::Global(id)) => layout.global_addr(lk, id),
                     _ => continue,
                 };
@@ -246,13 +282,19 @@ pub fn build_base_relocs(lk: &Linker, layout: &Layout) -> Result<Vec<u8>> {
 fn dos_header() -> [u8; 0x80] {
     let mut h = [0u8; 0x80];
     h[..64].copy_from_slice(&[
-        0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, //
-        0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, //
+        0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00,
+        0x00, //
+        0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, //
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, //
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00,
+        0x00, //
     ]);
     // push cs; pop ds; mov dx, msg; mov ah, 9; int 21h (print); mov ax, 4C01h; int 21h (exit 1)
-    let code = [0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd, 0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21];
+    let code = [
+        0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd, 0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21,
+    ];
     let msg = b"This program cannot be run in DOS mode.\r\r\n$";
     h[64..64 + code.len()].copy_from_slice(&code);
     h[64 + code.len()..64 + code.len() + msg.len()].copy_from_slice(msg);
@@ -261,7 +303,8 @@ fn dos_header() -> [u8; 0x80] {
 
 /// Writes the image to `path`.
 pub fn write(lk: &Linker, layout: &Layout, path: &Path, entry: Addr) -> Result<()> {
-    let open_err = |e: std::io::Error| err!("LINK", 1104, "cannot open file '{}': {e}", path.display());
+    let open_err =
+        |e: std::io::Error| err!("LINK", 1104, "cannot open file '{}': {e}", path.display());
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -299,20 +342,24 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
 
     // Split the output buffer into one disjoint `&mut [u8]` per chunk so that
     // chunks can be written by many threads without locks.
-    let mut order: Vec<u32> = (0..layout.chunks.len() as u32)
+    let mut order: Vec<ChunkId> = layout
+        .chunks
+        .indices()
         .filter(|&ci| {
-            let c = &layout.chunks[ci as usize];
+            let c = &layout.chunks[ci];
             !c.is_uninit() && c.size > 0
         })
         .collect();
-    order.sort_unstable_by_key(|&ci| layout.chunks[ci as usize].file_off);
-    let mut jobs: Vec<(u32, &mut [u8])> = Vec::with_capacity(order.len());
+    order.sort_unstable_by_key(|&ci| layout.chunks[ci].file_off);
+    let mut jobs: Vec<(ChunkId, &mut [u8])> = Vec::with_capacity(order.len());
     let mut rest: &mut [u8] = buf;
     let mut consumed = 0usize; // file offset where `rest` begins
     for ci in order {
-        let c = &layout.chunks[ci as usize];
+        let c = &layout.chunks[ci];
         // Layout assigned increasing, non-overlapping offsets: `file_off >= consumed`.
-        let skip = (c.file_off as usize).checked_sub(consumed).expect("chunks overlap");
+        let skip = (c.file_off as usize)
+            .checked_sub(consumed)
+            .expect("chunks overlap");
         let (_, tail) = std::mem::take(&mut rest).split_at_mut(skip);
         let (mine, tail) = tail.split_at_mut(c.size as usize);
         jobs.push((ci, mine));
@@ -321,30 +368,31 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
     }
 
     let ctx = RelocCtx { lk, layout };
-    jobs.into_par_iter().try_for_each(|(ci, out)| -> Result<()> {
-        let c = &layout.chunks[ci as usize];
-        match c.source {
-            ChunkSource::Section { file, section } => {
-                let data = lk.files[file as usize].sections[section as usize].data;
-                let n = data.len().min(out.len());
-                out[..n].copy_from_slice(&data[..n]);
-                if c.characteristics & IMAGE_SCN_CNT_CODE == 0 {
-                    out[n..].fill(0); // initialized data without raw bytes = zeros
+    jobs.into_par_iter()
+        .try_for_each(|(ci, out)| -> Result<()> {
+            let c = &layout.chunks[ci];
+            match c.source {
+                ChunkSource::Section { file, index } => {
+                    let data = lk.files[file].sections[index as usize].data;
+                    let n = data.len().min(out.len());
+                    out[..n].copy_from_slice(&data[..n]);
+                    if c.characteristics & IMAGE_SCN_CNT_CODE == 0 {
+                        out[n..].fill(0); // initialized data without raw bytes = zeros
+                    }
+                    ctx.apply(file, index, c.rva, out)
                 }
-                ctx.apply(file, section, c.rva, out)
+                ChunkSource::ImportTables => {
+                    layout.imports.write_idata(lk, out, c.rva);
+                    Ok(())
+                }
+                ChunkSource::Thunks => {
+                    let idata_rva = layout.chunks[layout.idata_chunk].rva;
+                    layout.imports.write_thunks(out, c.rva, idata_rva);
+                    Ok(())
+                }
+                ChunkSource::Common(_) => Ok(()),
             }
-            ChunkSource::ImportTables => {
-                layout.imports.write_idata(lk, out, c.rva);
-                Ok(())
-            }
-            ChunkSource::Thunks => {
-                let idata_rva = layout.chunks[layout.idata_chunk as usize].rva;
-                layout.imports.write_thunks(out, c.rva, idata_rva);
-                Ok(())
-            }
-            ChunkSource::Common(_) => Ok(()),
-        }
-    })?;
+        })?;
 
     sort_exception_table(layout, buf);
 
@@ -367,12 +415,16 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
 /// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 fn sort_exception_table(layout: &Layout, buf: &mut [u8]) {
     const ENTRY: usize = 12;
-    let Some(s) = layout.sections.iter().find(|s| s.name == ".pdata") else { return };
+    let Some(s) = layout.sections.iter().find(|s| s.name == ".pdata") else {
+        return;
+    };
     // Entries are 12 bytes; ignore a trailing partial entry (should not happen).
     let len = (s.virtual_size as usize / ENTRY) * ENTRY;
     let data = &mut buf[s.file_off as usize..][..len];
-    let mut entries: Vec<[u8; ENTRY]> =
-        data.chunks_exact(ENTRY).map(|c| c.try_into().unwrap()).collect();
+    let mut entries: Vec<[u8; ENTRY]> = data
+        .chunks_exact(ENTRY)
+        .map(|c| c.try_into().unwrap())
+        .collect();
     entries.par_sort_unstable_by_key(|e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
     for (dst, e) in data.chunks_exact_mut(ENTRY).zip(&entries) {
         dst.copy_from_slice(e);
@@ -421,7 +473,9 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     let timestamp = if cfg.brepro {
         0
     } else {
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as u32)
     };
     let coff = &mut buf[0x84..0x98];
     put_u16(coff, 0, lk.machine as u16); // Machine
@@ -506,8 +560,8 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
 
     // Data directories: (RVA, size) pairs at opt[112..240].
     let mut dirs = [(0u32, 0u32); dir::COUNT];
-    if layout.idata_chunk != crate::symtab::NONE {
-        let rva = layout.chunks[layout.idata_chunk as usize].rva;
+    if let Some(ci) = layout.idata_chunk.get() {
+        let rva = layout.chunks[ci].rva;
         let t = &layout.imports;
         // wrapping: in-image offsets (< 2 GiB).
         dirs[dir::IMPORT] = (rva.wrapping_add(t.idt_off), t.idt_size);

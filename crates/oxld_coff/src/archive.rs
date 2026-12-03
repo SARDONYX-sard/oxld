@@ -64,7 +64,11 @@ impl<'a> Archive<'a> {
         if !is_archive(data) {
             parse_bail!("not an archive");
         }
-        let mut ar = Self { data, long_names: &[], symbols: Vec::new() };
+        let mut ar = Self {
+            data,
+            long_names: &[],
+            symbols: Vec::new(),
+        };
 
         // Walk the special members at the beginning.
         let mut off = ARCHIVE_MAGIC.len();
@@ -105,7 +109,11 @@ impl<'a> Archive<'a> {
     /// Reads the member whose header starts at `offset` (as found in [`Self::symbols`]).
     pub fn member_at(&self, offset: u32) -> Result<Member<'a>> {
         let (raw_name, data) = self.raw_member(offset as usize)?;
-        Ok(Member { name: self.resolve_name(raw_name)?, data, offset })
+        Ok(Member {
+            name: self.resolve_name(raw_name)?,
+            data,
+            offset,
+        })
     }
 
     /// Iterates over all ordinary members (special `/` and `//` members skipped).
