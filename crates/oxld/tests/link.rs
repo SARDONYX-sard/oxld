@@ -266,6 +266,91 @@ fn opt_ref_discards_unreferenced_comdats() {
     }
 }
 
+/// A DLL exporting `add` (via `/EXPORT`) with its own import library, then
+/// a program linked against that library which calls `add(2, 40)` and
+/// returns the result as its exit code.
+#[test]
+fn dll_export_and_import_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    // add: lea eax, [rcx + rdx]; ret
+    let t = b.add_section(".text", TEXT, &[0x8d, 0x04, 0x11, 0xc3]);
+    b.add_symbol("add_impl", 0, t as i32, sym_class::EXTERNAL);
+    // dll_entry: mov eax, 1; ret   (TRUE = loading succeeded)
+    let e = b.add_section(".text", TEXT, &[0xb8, 1, 0, 0, 0, 0xc3]);
+    b.add_symbol("dll_entry", 0, e as i32, sym_class::EXTERNAL);
+    // `add` is also exported through a directive, like __declspec(dllexport).
+    b.add_section(
+        ".drectve",
+        IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE,
+        b" /EXPORT:other=add_impl ",
+    );
+    write(dir.path(), "math.obj", &b.build());
+    link_ok(
+        dir.path(),
+        &[
+            "/DLL",
+            "/ENTRY:dll_entry",
+            "/EXPORT:add=add_impl",
+            "/OUT:math.dll",
+            "math.obj",
+        ],
+    );
+    assert!(dir.path().join("math.lib").exists(), "default /IMPLIB");
+
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+        0xb9, 2, 0, 0, 0, // mov ecx, 2
+        0xba, 40, 0, 0, 0, // mov edx, 40
+        0xe8, 0, 0, 0, 0, // call add   (thunk from math.lib)
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 40
+        0xc3, // ret
+    ];
+    let t = b.add_section(".text", TEXT, &code);
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    let add = b.add_symbol("add", 0, 0, sym_class::EXTERNAL);
+    b.add_reloc(t, 15, add, amd64::REL32);
+    write(dir.path(), "main.obj", &b.build());
+    link_ok(
+        dir.path(),
+        &["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "main.obj", "math.lib"],
+    );
+    assert_eq!(run(&dir.path().join("main.exe")).status.code(), Some(42));
+
+    // /NOENTRY + /NOIMPLIB: a DLL without entry point and no .lib.
+    std::fs::remove_file(dir.path().join("math.lib")).unwrap();
+    link_ok(
+        dir.path(),
+        &[
+            "/DLL",
+            "/NOENTRY",
+            "/NOIMPLIB",
+            "/EXPORT:add=add_impl",
+            "/OUT:math2.dll",
+            "math.obj",
+        ],
+    );
+    assert!(!dir.path().join("math2.lib").exists());
+}
+
+#[test]
+fn undefined_export_is_lnk2001() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xc3]);
+    b.add_symbol("e", 0, t as i32, sym_class::EXTERNAL);
+    write(dir.path(), "x.obj", &b.build());
+    let out = oxld()
+        .current_dir(dir.path())
+        .args(["/DLL", "/ENTRY:e", "/EXPORT:missing", "x.obj"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("LNK2001") && err.contains("missing"), "{err}");
+}
+
 #[test]
 fn undefined_symbol_is_lnk2019() {
     let dir = tempfile::tempdir().unwrap();
@@ -498,4 +583,82 @@ fn msvc_cpp_debug_crt() {
         &["/Od", "/EHsc", "/MDd"],
         &[],
     );
+}
+
+/// Builds `mylib.dll` (exports via dllexport and a .def file) and a program
+/// using it, three ways: all link.exe, all oxld, and an oxld DLL + import
+/// library consumed by link.exe. All three programs must print the same.
+#[test]
+fn msvc_cpp_dll_exports() {
+    let Some(env) = msvc_env() else {
+        eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for f in ["dll_lib.cpp", "dll_lib.def", "dll_main.cpp"] {
+        std::fs::copy(fixtures.join(f), dir.path().join(f)).unwrap();
+    }
+    msvc(
+        env,
+        dir.path(),
+        "cl.exe",
+        &[
+            "/nologo",
+            "/c",
+            "/O2",
+            "/EHsc",
+            "/MD",
+            "dll_lib.cpp",
+            "dll_main.cpp",
+        ],
+    );
+
+    let oxld = env!("CARGO_BIN_EXE_oxld");
+    let mut outputs = Vec::new();
+    for (variant, dll_linker, exe_linker) in [
+        ("ms", "link.exe", "link.exe"),
+        ("ox", oxld, oxld),
+        ("mix", oxld, "link.exe"),
+    ] {
+        let sub = dir.path().join(variant);
+        std::fs::create_dir(&sub).unwrap();
+        for f in ["dll_lib.obj", "dll_lib.def", "dll_main.obj"] {
+            std::fs::copy(dir.path().join(f), sub.join(f)).unwrap();
+        }
+        msvc(
+            env,
+            &sub,
+            dll_linker,
+            &[
+                "/nologo",
+                "/DLL",
+                "/DEF:dll_lib.def",
+                "/OUT:mylib.dll",
+                "dll_lib.obj",
+            ],
+        );
+        msvc(
+            env,
+            &sub,
+            exe_linker,
+            &["/nologo", "dll_main.obj", "mylib.lib", "/OUT:main.exe"],
+        );
+        let out = Command::new(sub.join("main.exe"))
+            .current_dir(&sub)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{variant}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        outputs.push((variant, stdout));
+    }
+    assert!(
+        outputs[0]
+            .1
+            .starts_with("5 hello, dll 41 15 12 1\ncaught negative\nordinal 7: 30"),
+        "{outputs:?}"
+    );
+    for (variant, out) in &outputs[1..] {
+        assert_eq!(out, &outputs[0].1, "{variant} differs from link.exe");
+    }
 }

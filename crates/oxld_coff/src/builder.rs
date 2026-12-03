@@ -1,6 +1,7 @@
-//! A minimal COFF object writer, mainly for tests.
+//! Minimal writers for COFF objects, short import objects and archives.
 //!
-//! Lets tests create `.obj` files byte-by-byte without a compiler, e.g.
+//! Used by the linker to write import libraries (`/IMPLIB`), and by tests to
+//! create `.obj` files byte-by-byte without a compiler, e.g.
 //!
 //! ```
 //! use oxld_coff::builder::ObjectBuilder;
@@ -19,8 +20,10 @@
 //! Only what the readers need is emitted: no line numbers, no checksums.
 //!
 //! Arithmetic note: unlike the readers, every size here comes from the caller
-//! (test code), not from an untrusted file, so plain `+`/`*` are used; an
-//! overflow would be a bug in the test and panics in debug builds.
+//! (the linker's own data or test code), not from an untrusted file, and is
+//! tiny compared to `usize`, so plain `+`/`*` are used; an overflow would be a
+//! bug and panics in debug builds. Narrowing casts that could truncate use
+//! `try_from(..).expect(..)`.
 
 use crate::consts::Machine;
 
@@ -254,15 +257,138 @@ pub fn import_object(machine: Machine, symbol: &str, dll: &str, hint: u16, typ: 
     v
 }
 
-/// Builds an `ar` archive (`.lib`) with a first linker member.
+// ---------------------------------------------------------------------------
+// Import library members
+// ---------------------------------------------------------------------------
+//
+// An import library (`foo.lib` for `foo.dll`) holds one short import object per
+// export (see [`import_object`]) plus three small regular objects. Linkers that
+// build the import directory themselves (oxld, lld, modern link.exe) do not
+// need them, but older tools pull `__IMPORT_DESCRIPTOR_foo` to get the
+// directory entry the way pre-short-import libraries worked, so every import
+// library carries them. Their layout follows LLVM's `COFFImportFile.cpp`.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception (LLVM Project: llvm/lib/Object/COFFImportFile.cpp)
+
+const IMAGE_SCN_ALIGN_2BYTES: u32 = 0x0020_0000;
+const IMAGE_SCN_ALIGN_4BYTES: u32 = 0x0030_0000;
+const IMAGE_SCN_ALIGN_8BYTES: u32 = 0x0040_0000;
+const IDATA_RW: u32 = crate::consts::IMAGE_SCN_CNT_INITIALIZED_DATA
+    | crate::consts::IMAGE_SCN_MEM_READ
+    | crate::consts::IMAGE_SCN_MEM_WRITE;
+
+/// The "image-relative 32-bit" relocation type of `machine` (`ADDR32NB` on x64).
+fn rva_reloc(machine: Machine) -> u16 {
+    match machine {
+        Machine::I386 => 0x7,  // IMAGE_REL_I386_DIR32NB
+        Machine::Arm64 => 0x2, // IMAGE_REL_ARM64_ADDR32NB
+        Machine::ArmNt => 0x2, // IMAGE_REL_ARM_ADDR32NB
+        _ => crate::consts::amd64::ADDR32NB,
+    }
+}
+
+/// Symbol names that tie the three descriptor objects of `dll` together.
+///
+/// e.g. `foo.dll` => (`__IMPORT_DESCRIPTOR_foo`, `__NULL_IMPORT_DESCRIPTOR`,
+/// `\x7ffoo_NULL_THUNK_DATA`). The `\x7f` byte keeps the name from clashing
+/// with any C identifier.
+pub fn import_descriptor_names(dll: &str) -> (String, &'static str, String) {
+    let stem = dll.rsplit_once('.').map_or(dll, |(s, _)| s);
+    (
+        format!("__IMPORT_DESCRIPTOR_{stem}"),
+        "__NULL_IMPORT_DESCRIPTOR",
+        format!("\x7f{stem}_NULL_THUNK_DATA"),
+    )
+}
+
+/// `__IMPORT_DESCRIPTOR_foo`: one 20-byte import directory entry (`.idata$2`)
+/// whose name, lookup-table and address-table fields are relocated to the
+/// DLL name (`.idata$6`) and to the `.idata$4` / `.idata$5` groups.
+pub fn import_descriptor(machine: Machine, dll: &str) -> Vec<u8> {
+    let (desc, null_desc, null_thunk) = import_descriptor_names(dll);
+    let mut b = ObjectBuilder::new(machine);
+    let idt = b.add_section(".idata$2", IMAGE_SCN_ALIGN_4BYTES | IDATA_RW, &[0; 20]);
+    let mut name = dll.as_bytes().to_vec();
+    name.push(0);
+    let name_sec = b.add_section(".idata$6", IMAGE_SCN_ALIGN_2BYTES | IDATA_RW, &name);
+    use crate::consts::sym_class::{EXTERNAL, SECTION, STATIC};
+    b.add_symbol(&desc, 0, idt as i32, EXTERNAL);
+    b.add_symbol(".idata$2", 0, idt as i32, SECTION);
+    let s_name = b.add_symbol(".idata$6", 0, name_sec as i32, STATIC);
+    let s_ilt = b.add_symbol(".idata$4", 0, 0, SECTION);
+    let s_iat = b.add_symbol(".idata$5", 0, 0, SECTION);
+    b.add_symbol(null_desc, 0, 0, EXTERNAL);
+    b.add_symbol(&null_thunk, 0, 0, EXTERNAL);
+    let r = rva_reloc(machine);
+    // IMAGE_IMPORT_DESCRIPTOR: ILT RVA @0, TimeDateStamp @4, ForwarderChain @8,
+    // Name RVA @12, IAT RVA @16.
+    b.add_reloc(idt, 12, s_name, r);
+    b.add_reloc(idt, 0, s_ilt, r);
+    b.add_reloc(idt, 16, s_iat, r);
+    b.build()
+}
+
+/// `__NULL_IMPORT_DESCRIPTOR`: the all-zero entry that ends the import directory
+/// (`.idata$3` sorts after every DLL's `.idata$2`).
+pub fn null_import_descriptor(machine: Machine) -> Vec<u8> {
+    let mut b = ObjectBuilder::new(machine);
+    let s = b.add_section(".idata$3", IMAGE_SCN_ALIGN_4BYTES | IDATA_RW, &[0; 20]);
+    b.add_symbol(
+        "__NULL_IMPORT_DESCRIPTOR",
+        0,
+        s as i32,
+        crate::consts::sym_class::EXTERNAL,
+    );
+    b.build()
+}
+
+/// `\x7ffoo_NULL_THUNK_DATA`: the zero entries that end this DLL's import
+/// address table (`.idata$5`) and import lookup table (`.idata$4`).
+pub fn null_thunk(machine: Machine, dll: &str) -> Vec<u8> {
+    let (_, _, null_thunk) = import_descriptor_names(dll);
+    let (size, align) = match machine {
+        Machine::I386 | Machine::ArmNt => (4, IMAGE_SCN_ALIGN_4BYTES),
+        _ => (8, IMAGE_SCN_ALIGN_8BYTES),
+    };
+    let zeros = vec![0u8; size];
+    let mut b = ObjectBuilder::new(machine);
+    let iat = b.add_section(".idata$5", align | IDATA_RW, &zeros);
+    b.add_section(".idata$4", align | IDATA_RW, &zeros);
+    b.add_symbol(
+        &null_thunk,
+        0,
+        iat as i32,
+        crate::consts::sym_class::EXTERNAL,
+    );
+    b.build()
+}
+
+/// Builds an `ar` archive (`.lib`) in the Microsoft format.
 ///
 /// `members` = `(member name, contents, symbols defined by it)`.
+///
+/// Layout (Microsoft PE/COFF spec, "Archive (Library) File Format"):
+///
+/// 1. `!<arch>\n` magic.
+/// 2. First linker member `/`: big-endian symbol count, big-endian member
+///    offsets (one per symbol), then the NUL-terminated symbol names, in
+///    member order. This is the traditional System V index.
+/// 3. Second linker member `/`: little-endian member count and offsets, then
+///    the symbol count, 1-based u16 member *indices* and names, sorted by
+///    name so a linker can binary-search it. link.exe reads this one.
+/// 4. Long-names member `//` for member names of 16 bytes or more.
+/// 5. The members, each after a 60-byte header and padded to an even offset.
+///
+/// Used for import libraries written with `/IMPLIB` and by tests.
 pub fn archive(members: &[(&str, &[u8], &[&str])]) -> Vec<u8> {
     fn header(name: &str, size: usize) -> Vec<u8> {
-        let h = format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 0);
+        // name(16) date(12) uid(6) gid(6) mode(8) size(10) "`\n"(2) = 60 bytes.
+        // `mode` 0 matches what link.exe/lib.exe write for import libraries.
+        let h = format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, "", "", 0);
         assert_eq!(h.len(), 60);
         h.into_bytes()
     }
+    let pad = |n: usize| n + (n & 1);
+
     // Long names table for names >= 16 chars.
     let mut long_names = Vec::new();
     let names: Vec<String> = members
@@ -281,22 +407,29 @@ pub fn archive(members: &[(&str, &[u8], &[&str])]) -> Vec<u8> {
 
     let nsyms: usize = members.iter().map(|m| m.2.len()).sum();
     let sym_names_len: usize = members.iter().flat_map(|m| m.2).map(|s| s.len() + 1).sum();
-    let linker_member_size = 4 + 4 * nsyms + sym_names_len;
+    let first_size = 4 + 4 * nsyms + sym_names_len;
+    let second_size = 4 + 4 * members.len() + 4 + 2 * nsyms + sym_names_len;
 
     // Compute member offsets.
-    let pad = |n: usize| n + (n & 1);
-    let mut off = 8 + 60 + pad(linker_member_size);
+    let mut off = 8 + 60 + pad(first_size) + 60 + pad(second_size);
     if !long_names.is_empty() {
         off += 60 + pad(long_names.len());
     }
     let mut offsets = Vec::new();
     for (_, data, _) in members {
-        offsets.push(off as u32);
+        offsets.push(u32::try_from(off).expect("archive too large"));
         off += 60 + pad(data.len());
     }
 
     let mut out = b"!<arch>\n".to_vec();
-    out.extend(header("/", linker_member_size));
+    let align = |out: &mut Vec<u8>| {
+        if out.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+    };
+
+    // First linker member (big-endian, member order).
+    out.extend(header("/", first_size));
     out.extend_from_slice(&(nsyms as u32).to_be_bytes());
     for (i, m) in members.iter().enumerate() {
         for _ in m.2.iter() {
@@ -309,22 +442,42 @@ pub fn archive(members: &[(&str, &[u8], &[&str])]) -> Vec<u8> {
             out.push(0);
         }
     }
-    if out.len() % 2 == 1 {
-        out.push(b'\n');
+    align(&mut out);
+
+    // Second linker member (little-endian, sorted by name).
+    let mut sorted: Vec<(&str, u16)> = members
+        .iter()
+        .enumerate()
+        .flat_map(|(i, m)| {
+            let idx = u16::try_from(i + 1).expect("too many archive members");
+            m.2.iter().map(move |s| (*s, idx))
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    out.extend(header("/", second_size));
+    out.extend_from_slice(&(members.len() as u32).to_le_bytes());
+    for o in &offsets {
+        out.extend_from_slice(&o.to_le_bytes());
     }
+    out.extend_from_slice(&(nsyms as u32).to_le_bytes());
+    for (_, idx) in &sorted {
+        out.extend_from_slice(&idx.to_le_bytes());
+    }
+    for (name, _) in &sorted {
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+    }
+    align(&mut out);
+
     if !long_names.is_empty() {
         out.extend(header("//", long_names.len()));
         out.extend_from_slice(&long_names);
-        if out.len() % 2 == 1 {
-            out.push(b'\n');
-        }
+        align(&mut out);
     }
     for (i, (_, data, _)) in members.iter().enumerate() {
         out.extend(header(&names[i], data.len()));
         out.extend_from_slice(data);
-        if out.len() % 2 == 1 {
-            out.push(b'\n');
-        }
+        align(&mut out);
     }
     out
 }

@@ -35,6 +35,7 @@ use oxld_coff::consts::{
 use rustc_hash::FxHashMap;
 
 use crate::error::Result;
+use crate::exports::ExportTable;
 use crate::ids::{ChunkId, FileId, Idx, IndexVec, SectionNumber, SymId};
 use crate::imports::ImportTables;
 use crate::imports::NO_OFFSET;
@@ -62,6 +63,8 @@ pub enum ChunkSource {
     Thunks,
     /// All import tables (`.idata`).
     ImportTables,
+    /// The export table (`.edata`) of a DLL.
+    Exports,
 }
 
 /// The unit of layout: a contiguous block placed in an output section.
@@ -113,6 +116,9 @@ pub struct Layout {
     /// Chunks holding the import tables / thunks, or `ChunkId::NONE`.
     pub idata_chunk: ChunkId,
     pub thunks_chunk: ChunkId,
+    /// Export table layout and its chunk (`ChunkId::NONE` without exports).
+    pub exports: Option<ExportTable>,
+    pub edata_chunk: ChunkId,
     /// Size of all headers, rounded to `FILE_ALIGN`.
     pub headers_size: u32,
     pub image_size: u32,
@@ -400,6 +406,26 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         });
     }
 
+    let dll_name = lk
+        .config
+        .out
+        .as_deref()
+        .map(crate::exports::dll_name)
+        .unwrap_or_default();
+    let exports = ExportTable::build(&lk.exports, &dll_name)?;
+    let mut edata_chunk = ChunkId::NONE;
+    if let Some(t) = &exports {
+        edata_chunk = chunks.push(Chunk {
+            source: ChunkSource::Exports,
+            name: ".edata", // merged into .rdata, like link.exe
+            size: t.size,
+            align: 4,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            rva: 0,
+            file_off: 0,
+        });
+    }
+
     // 2. Group chunks into output sections.
     let mut merges = lk.merges.clone();
     for (from, to) in [
@@ -503,6 +529,8 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         imports,
         idata_chunk,
         thunks_chunk,
+        exports,
+        edata_chunk,
         headers_size,
         image_size: rva,
         file_size: file_off,

@@ -1,0 +1,5 @@
+; Module-definition file for dll_lib.cpp.
+LIBRARY mylib
+EXPORTS
+    def_only @7
+    triple = def_only

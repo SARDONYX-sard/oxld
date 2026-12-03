@@ -21,6 +21,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{Config, Directives, normalize_lib_name};
 use crate::error::{Error, Result, warn};
+use crate::exports::{Export, ExportSource, ExportSpec};
 use crate::ids::{ArchiveId, ChunkId, FileId, ImportId, IndexVec, SectionNumber, SymId};
 use crate::symtab::{SymKind, SymbolTable, leak};
 use crate::{bail, err};
@@ -130,6 +131,11 @@ pub struct Linker {
     fail_if_mismatch: FxHashMap<String, (String, String)>,
     /// Non-fatal errors (e.g. duplicate symbols) collected so we can report them all.
     pub errors: Vec<Error>,
+    /// Export requests in arrival order, with the symbol each refers to
+    /// (`SymId::NONE` for forwarders). Turned into `exports` by [`Linker::finalize_exports`].
+    export_requests: Vec<(ExportSpec, ExportSource, SymId)>,
+    /// Final export list, sorted by name with ordinals assigned.
+    pub exports: Vec<Export>,
 }
 
 /// Memory-maps a file and leaks the mapping (see [`leak`] for why).
@@ -175,6 +181,8 @@ impl Linker {
             pending_default_libs: Vec::new(),
             fail_if_mismatch: FxHashMap::default(),
             errors: Vec::new(),
+            export_requests: Vec::new(),
+            exports: Vec::new(),
         }
     }
 
@@ -537,6 +545,9 @@ impl Linker {
             self.add_alternate_name(from, to);
         }
         self.merges.extend(d.merges);
+        for spec in d.exports {
+            self.add_export(spec, ExportSource::Directive);
+        }
         for (key, value) in d.fail_if_mismatch {
             match self.fail_if_mismatch.get(&key) {
                 Some((v, first)) if *v != value => bail!(
@@ -551,6 +562,26 @@ impl Linker {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Records an export request. The exported symbol becomes a root: it must be
+    /// defined (else LNK2001), and its object is loaded from a library if needed.
+    fn add_export(&mut self, spec: ExportSpec, source: ExportSource) {
+        let sym = if spec.forward_to.is_some() {
+            SymId::NONE // lives in another DLL: nothing to resolve here
+        } else {
+            let (id, _) = self.symtab.intern(leak(spec.internal.clone()));
+            self.roots.push(id);
+            self.reference(id);
+            id
+        };
+        self.export_requests.push((spec, source, sym));
+    }
+
+    /// Deduplicates and sorts the exports and assigns ordinals; call after [`Linker::resolve`].
+    pub fn finalize_exports(&mut self) -> Result<()> {
+        self.exports = crate::exports::finalize(std::mem::take(&mut self.export_requests))?;
         Ok(())
     }
 
@@ -645,10 +676,16 @@ impl Linker {
                 _ => "mainCRTStartup".into(),
             },
         };
-        let (id, _) = self.symtab.intern(leak(entry));
-        self.entry = Some(id);
-        self.roots.push(id);
-        self.reference(id);
+        // `/NOENTRY` (DLLs only): AddressOfEntryPoint stays 0.
+        if !(self.config.no_entry && self.config.dll) {
+            let (id, _) = self.symtab.intern(leak(entry));
+            self.entry = Some(id);
+            self.roots.push(id);
+            self.reference(id);
+        }
+        for spec in std::mem::take(&mut self.config.exports) {
+            self.add_export(spec, ExportSource::CommandLine);
+        }
         for inc in std::mem::take(&mut self.config.includes) {
             let (id, _) = self.symtab.intern(leak(inc));
             self.roots.push(id);

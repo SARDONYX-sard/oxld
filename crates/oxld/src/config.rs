@@ -93,9 +93,49 @@ pub struct Config {
     ///
     /// - Meaning: produce a dynamic-link library instead of an executable.
     /// - Action: sets `IMAGE_FILE_DLL`, default base 0x180000000, default entry
-    ///   `_DllMainCRTStartup`, and (once supported) emits an export table.
-    /// - Range: flag. Default off.
+    ///   `_DllMainCRTStartup`, and writes an export table plus an import library
+    ///   if anything is exported.
+    /// - Range: flag. Default off. A `.def` file with `LIBRARY` also implies it.
     pub dll: bool,
+
+    /// `/NOENTRY`
+    ///
+    /// - Meaning: the DLL has no entry point (a resource-only DLL, or one whose
+    ///   code needs no per-process initialization).
+    /// - Action: `AddressOfEntryPoint` = 0 and no entry symbol is required.
+    /// - Range: flag, only meaningful with `/DLL`. Default off.
+    pub no_entry: bool,
+
+    /// `/EXPORT:entryname[=internal][,@ordinal[,NONAME]][,DATA][,PRIVATE]`
+    ///
+    /// - Meaning: make a function or variable callable from other modules by
+    ///   name (and/or by number) through the DLL's export table.
+    /// - Action: the internal symbol becomes a root (its object is linked in),
+    ///   and gets an entry in `.edata`; see [`crate::exports`].
+    /// - Range: any number of times. Also comes from `.def` files (`/DEF`) and
+    ///   from `/EXPORT` directives that `__declspec(dllexport)` puts into objects.
+    /// - e.g. `/EXPORT:add`, `/EXPORT:plus=add`, `/EXPORT:counter,DATA`.
+    pub exports: Vec<crate::exports::ExportSpec>,
+
+    /// `/DEF:filename`
+    ///
+    /// - Meaning: a module-definition file listing exports (`EXPORTS` section)
+    ///   and optionally the DLL name (`LIBRARY`), base, stack and heap sizes.
+    /// - Action: read once at startup, see [`crate::exports::parse_def`].
+    /// - e.g. `/DEF:mylib.def` (rustc passes one for every `cdylib`/`proc-macro`).
+    pub def_file: Option<PathBuf>,
+
+    /// `/IMPLIB:filename`
+    ///
+    /// - Meaning: where to write the import library: the small `.lib` that
+    ///   *other* programs link against to call this DLL's exports.
+    /// - Action: written after the image, only if there is at least one export.
+    /// - Range: any path. Default: the output path with extension `.lib`.
+    /// - e.g. `/OUT:foo.dll` => `foo.lib`.
+    pub implib: Option<PathBuf>,
+
+    /// `/NOIMPLIB`: do not write an import library even if there are exports.
+    pub no_implib: bool,
 
     /// `/BASE:address`
     ///
@@ -277,6 +317,11 @@ impl Default for Config {
             subsystem_version: None,
             machine: None,
             dll: false,
+            no_entry: false,
+            exports: Vec::new(),
+            def_file: None,
+            implib: None,
+            no_implib: false,
             image_base: None,
             dynamic_base: true,
             high_entropy_va: true,
@@ -346,7 +391,7 @@ pub fn parse_int(s: &str) -> Option<u64> {
 }
 
 /// Parses `reserve[,commit]`.
-fn parse_size_pair(opt: &str, v: &str, default_commit: u64) -> Result<(u64, u64)> {
+pub(crate) fn parse_size_pair(opt: &str, v: &str, default_commit: u64) -> Result<(u64, u64)> {
     let mut it = v.split(',');
     let reserve = it.next().and_then(parse_int);
     let commit = it.next().map(parse_int).unwrap_or(Some(default_commit));
@@ -443,6 +488,11 @@ impl Config {
                     })
                 }
                 "dll" => c.dll = true,
+                "noentry" => c.no_entry = true,
+                "export" => c.exports.push(crate::exports::ExportSpec::parse(req()?)?),
+                "def" => c.def_file = Some(PathBuf::from(req()?)),
+                "implib" => c.implib = Some(PathBuf::from(req()?)),
+                "noimplib" => c.no_implib = true,
                 "base" => match parse_int(req()?) {
                     Some(b) => c.image_base = Some(b),
                     None => bail!("LINK", 1147, "invalid number specified with option '/BASE'"),
@@ -561,6 +611,8 @@ pub struct Directives {
     /// `/FAILIFMISMATCH:key=value` — every object must agree on `value` for `key`.
     /// e.g. `_MSC_VER=1900`, `RuntimeLibrary=MT_StaticRelease` (prevents mixing /MT and /MD objects).
     pub fail_if_mismatch: Vec<(String, String)>,
+    /// `/EXPORT:...` from `__declspec(dllexport)`. e.g. `/EXPORT:?f@@YAXXZ`.
+    pub exports: Vec<crate::exports::ExportSpec>,
 }
 
 impl Directives {
@@ -586,8 +638,9 @@ impl Directives {
                 "alternatename" => d.alternate_names.push(parse_pair("/ALTERNATENAME", v)?),
                 "merge" => d.merges.push(parse_pair("/MERGE", v)?),
                 "failifmismatch" => d.fail_if_mismatch.push(parse_pair("/FAILIFMISMATCH", v)?),
-                // TODO: /EXPORT (needs export table support), /SECTION, /GUARDSYM.
-                "export" | "section" | "guardsym" | "manifestdependency" | "editandcontinue"
+                "export" => d.exports.push(crate::exports::ExportSpec::parse(v)?),
+                // TODO: /SECTION, /GUARDSYM.
+                "section" | "guardsym" | "manifestdependency" | "editandcontinue"
                 | "throwingnew" | "disallowlib" | "entry" | "subsystem" | "stack" | "heap"
                 | "release" | "incremental" | "opt" | "ignore" | "cetcompat" | "inferasanlibs"
                 | "dependentloadflag" => {}

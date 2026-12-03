@@ -19,6 +19,7 @@
 mod cmdline;
 mod config;
 mod error;
+mod exports;
 mod gc;
 mod ids;
 mod imports;
@@ -91,7 +92,8 @@ fn run(args: Vec<String>) -> Result<()> {
         eprintln!("usage: oxld [options] [files] [@commandfile]");
         return Ok(());
     }
-    let config = Config::parse(&args)?;
+    let mut config = Config::parse(&args)?;
+    exports::load_def_file(&mut config)?;
     let mut t = Timer::new(config.time);
 
     let mut lk = Linker::new(config);
@@ -106,6 +108,7 @@ fn run(args: Vec<String>) -> Result<()> {
         }
         crate::bail!("LINK", 1169, "one or more multiply defined symbols found");
     }
+    lk.finalize_exports()?;
     t.phase("resolve");
 
     // Reports undefined symbols over everything that was loaded (like link.exe,
@@ -117,18 +120,21 @@ fn run(args: Vec<String>) -> Result<()> {
         t.phase("gc");
     }
 
+    // The output name is needed before layout: the export table records it.
+    let out = lk.config.out.clone().unwrap_or_else(|| default_output(&lk));
+    lk.config.out = Some(out.clone());
     let mut layout = layout::layout(&mut lk, &referenced)?;
     t.phase("layout");
     let relocs = writer::build_base_relocs(&lk, &layout)?;
     layout.add_reloc_section(relocs)?;
     t.phase("base relocs");
 
-    let out = lk.config.out.clone().unwrap_or_else(|| default_output(&lk));
     let entry = match lk.entry {
         Some(id) => layout.global_addr(&lk, id),
         None => layout::Addr::Undefined,
     };
     writer::write(&lk, &layout, &out, entry)?;
+    exports::write_import_library(&lk, &out)?;
     t.phase("write");
     t.total();
     // Skip running destructors for the (large) link state: the process is about

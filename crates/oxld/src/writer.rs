@@ -484,6 +484,12 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
                     layout.imports.write_thunks(out, c.rva, idata_rva);
                     Ok(())
                 }
+                ChunkSource::Exports => {
+                    if let Some(t) = &layout.exports {
+                        t.write(lk, layout, out, c.rva);
+                    }
+                    Ok(())
+                }
                 ChunkSource::Common(_) => Ok(()),
             }
         })?;
@@ -661,6 +667,9 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
 
     // Data directories: (RVA, size) pairs at opt[112..240].
     let mut dirs = [(0u32, 0u32); dir::COUNT];
+    if let (Some(ci), Some(t)) = (layout.edata_chunk.get(), &layout.exports) {
+        dirs[dir::EXPORT] = (layout.chunks[ci].rva, t.size);
+    }
     if let Some(ci) = layout.idata_chunk.get() {
         let rva = layout.chunks[ci].rva;
         let t = &layout.imports;
