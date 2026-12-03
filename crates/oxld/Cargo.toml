@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 oxld_coff = { workspace = true }
+hashbrown = { workspace = true }
 memmap2 = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }

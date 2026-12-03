@@ -19,7 +19,7 @@
 //!
 //! Anything still `Undefined` and referenced at the end is LNK2019/LNK2001.
 
-use rustc_hash::FxHashMap;
+use hashbrown::HashTable;
 
 use crate::ids::{ArchiveId, ChunkId, FileId, ImportId, IndexVec, SectionNumber, SymId};
 
@@ -62,17 +62,34 @@ pub struct Symbol {
     pub chunk: ChunkId,
 }
 
+/// Hashes a symbol name. Exposed so that hashes can be computed ahead of time
+/// on worker threads (see [`SymbolTable::intern_hashed`]).
+#[inline]
+pub fn hash_name(name: &str) -> u64 {
+    use core::hash::BuildHasher;
+    rustc_hash::FxBuildHasher.hash_one(name)
+}
+
 #[derive(Debug, Default)]
 pub struct SymbolTable {
     pub syms: IndexVec<SymId, Symbol>,
-    map: FxHashMap<&'static str, SymId>,
+    /// name -> id. A `HashTable` (instead of a `HashMap`) lets callers pass a
+    /// precomputed hash, so the expensive string hashing happens in parallel
+    /// while only the cheap probe runs on the main thread.
+    map: HashTable<SymId>,
 }
 
 impl SymbolTable {
     /// Returns the ID for `name`, inserting an `Undefined` entry if absent.
     /// The `bool` is `true` if the entry was newly created.
     pub fn intern(&mut self, name: &'static str) -> (SymId, bool) {
-        if let Some(&id) = self.map.get(name) {
+        self.intern_hashed(name, hash_name(name))
+    }
+
+    /// Like [`Self::intern`] with `hash == hash_name(name)` already computed.
+    pub fn intern_hashed(&mut self, name: &'static str, hash: u64) -> (SymId, bool) {
+        let syms = &self.syms;
+        if let Some(&id) = self.map.find(hash, |&id| syms[id].name == name) {
             return (id, false);
         }
         let id = self.syms.push(Symbol {
@@ -81,12 +98,16 @@ impl SymbolTable {
             alias: None,
             chunk: ChunkId::NONE,
         });
-        self.map.insert(name, id);
+        let syms = &self.syms;
+        self.map
+            .insert_unique(hash, id, |&id| hash_name(syms[id].name));
         (id, true)
     }
 
     pub fn find(&self, name: &str) -> Option<SymId> {
-        self.map.get(name).copied()
+        self.map
+            .find(hash_name(name), |&id| self.syms[id].name == name)
+            .copied()
     }
 
     #[inline]

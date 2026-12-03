@@ -16,6 +16,7 @@ use oxld_coff::consts::{
 };
 use oxld_coff::import::{self, ImportKind, ImportObject};
 use oxld_coff::object::ObjectFile;
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{Config, Directives, normalize_lib_name};
@@ -107,6 +108,8 @@ pub struct Linker {
     pub entry: Option<SymId>,
 
     archives: IndexVec<ArchiveId, ArchiveFile>,
+    /// Library search path: `/LIBPATH` directories, then the `LIB` environment variable.
+    lib_dirs: Vec<PathBuf>,
     /// Archive members waiting to be loaded: (archive, member header offset).
     queue: VecDeque<(ArchiveId, u32)>,
     /// Normalized names of libraries already added (to avoid adding twice).
@@ -141,6 +144,10 @@ pub fn read_file(path: &Path) -> Result<&'static [u8]> {
 impl Linker {
     pub fn new(config: Config) -> Self {
         let merges = config.merges.clone();
+        let mut lib_dirs = config.libpaths.clone();
+        if let Some(v) = std::env::var_os("LIB") {
+            lib_dirs.extend(std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()));
+        }
         Self {
             machine: config.machine.unwrap_or(Machine::Unknown),
             config,
@@ -151,6 +158,7 @@ impl Linker {
             merges,
             entry: None,
             archives: IndexVec::new(),
+            lib_dirs,
             queue: VecDeque::new(),
             added_libs: FxHashSet::default(),
             pending_default_libs: Vec::new(),
@@ -163,89 +171,32 @@ impl Linker {
     // Library search
     // -----------------------------------------------------------------------
 
-    /// Finds a library file the way link.exe does: as given (relative to the
-    /// current directory), then in each `/LIBPATH`, then in each `LIB` env dir.
-    ///
-    /// e.g. `kernel32` => `C:\Program Files (x86)\Windows Kits\10\lib\...\um\x64\kernel32.lib`.
-    pub fn find_lib(&self, name: &str) -> Option<PathBuf> {
-        let mut names = vec![PathBuf::from(name)];
-        if Path::new(name).extension().is_none() {
-            names.push(PathBuf::from(format!("{name}.lib")));
-        }
-        for n in &names {
-            if n.is_file() {
-                return Some(n.clone());
-            }
-        }
-        // Absolute paths are not searched in library directories.
-        if Path::new(name).is_absolute() {
-            return None;
-        }
-        let env_dirs: Vec<PathBuf> = std::env::var_os("LIB")
-            .map(|v| std::env::split_paths(&v).collect())
-            .unwrap_or_default();
-        for dir in self.config.libpaths.iter().chain(&env_dirs) {
-            for n in &names {
-                let p = dir.join(n);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-        None
-    }
-
     // -----------------------------------------------------------------------
     // Adding inputs
     // -----------------------------------------------------------------------
 
-    /// Adds a command-line input file.
-    pub fn add_input(&mut self, path: &Path) -> Result<()> {
-        let is_lib = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("lib"));
-        let resolved = if is_lib {
-            self.find_lib(&path.to_string_lossy())
-        } else {
-            None
-        };
-        let path = match resolved {
-            Some(p) => p,
-            None if path.extension().is_none() => path.with_extension("obj"),
-            None => path.to_path_buf(),
-        };
-        let data = read_file(&path)?;
-        let display = path.display().to_string();
-        if archive::is_archive(data) {
-            self.added_libs.insert(normalize_lib_name(&display));
-            return self.add_archive(path, data);
+    /// Merges an input that was read/parsed (possibly in parallel) by [`load_input`]
+    /// or [`load_member`].
+    fn merge_loaded(&mut self, loaded: Loaded) -> Result<()> {
+        match loaded {
+            Loaded::Archive { path, ar } => {
+                self.added_libs
+                    .insert(normalize_lib_name(&path.to_string_lossy()));
+                self.register_archive(path, ar);
+                Ok(())
+            }
+            Loaded::Object(p) => {
+                if self.config.verbose {
+                    eprintln!("    Loaded {}", p.name);
+                }
+                self.merge_object(*p)
+            }
+            Loaded::Import { display, imp } => self.merge_import(&display, imp),
         }
-        if import::is_import_object(data) {
-            return self.add_import(&display, data);
-        }
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("res"))
-        {
-            bail!(display, 1107, "resource files (.res) are not supported yet");
-        }
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("def"))
-        {
-            bail!(
-                display,
-                1107,
-                "module-definition files (.def) are not supported yet"
-            );
-        }
-        self.add_object(display, data)
     }
 
     /// Registers the archive's symbol index as lazy symbols.
-    fn add_archive(&mut self, path: PathBuf, data: &'static [u8]) -> Result<()> {
-        let ar = Archive::parse(data)
-            .map_err(|e| err!(path.display(), 1107, "invalid or corrupt file: {e}"))?;
+    fn register_archive(&mut self, path: PathBuf, ar: Archive<'static>) {
         let archive_id = self.archives.next_id();
         for &(name, member) in &ar.symbols {
             let (id, new) = self.symtab.intern(name);
@@ -265,26 +216,32 @@ impl Linker {
             ar,
             loaded: FxHashSet::default(),
         });
-        Ok(())
     }
 
-    /// Loads one archive member (an object or an import object).
-    fn load_member(&mut self, archive_id: ArchiveId, member_off: u32) -> Result<()> {
-        let ar = &mut self.archives[archive_id];
-        if !ar.loaded.insert(member_off) {
-            return Ok(());
+    /// Loads every queued archive member.
+    ///
+    /// The queue is processed in *waves*: all members currently queued are
+    /// parsed in parallel, then merged one by one in queue order. Merging may
+    /// queue more members, which form the next wave. This is the same order a
+    /// one-at-a-time FIFO would produce, so results are deterministic.
+    fn load_queued_members(&mut self) -> Result<()> {
+        while !self.queue.is_empty() {
+            let mut wave = Vec::with_capacity(self.queue.len());
+            for (a, m) in self.queue.drain(..) {
+                if self.archives[a].loaded.insert(m) {
+                    wave.push((a, m));
+                }
+            }
+            let archives = &self.archives;
+            let loaded: Vec<Result<Loaded>> = wave
+                .par_iter()
+                .map(|&(a, m)| load_member(&archives[a], m))
+                .collect();
+            for l in loaded {
+                self.merge_loaded(l?)?;
+            }
         }
-        let member = ar
-            .ar
-            .member_at(member_off)
-            .map_err(|e| err!(ar.path.display(), 1107, "invalid or corrupt file: {e}"))?;
-        let lib = ar.path.file_name().unwrap_or_default().to_string_lossy();
-        let display = format!("{lib}({})", member.name);
-        if import::is_import_object(member.data) {
-            self.add_import(&display, member.data)
-        } else {
-            self.add_object(display, member.data)
-        }
+        Ok(())
     }
 
     /// Marks a symbol as referenced; if it is lazy, schedules its member for loading.
@@ -320,10 +277,8 @@ impl Linker {
         }
     }
 
-    /// Adds a short import object (member of an import library).
-    fn add_import(&mut self, display: &str, data: &'static [u8]) -> Result<()> {
-        let imp = ImportObject::parse(data)
-            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+    /// Adds a parsed short import object (member of an import library).
+    fn merge_import(&mut self, display: &str, imp: ImportObject<'static>) -> Result<()> {
         self.check_machine(display, imp.machine)?;
 
         let import_id = self.imports.next_id();
@@ -386,65 +341,28 @@ impl Linker {
         Ok(())
     }
 
-    /// Adds an object file: sections, COMDAT decisions, symbols, directives.
-    fn add_object(&mut self, name: String, data: &'static [u8]) -> Result<()> {
-        let obj = ObjectFile::parse(data)
-            .map_err(|e| err!(name, 1107, "invalid or corrupt file: {e}"))?;
+    /// Merges a parsed object into the link: COMDAT decisions, symbols, directives.
+    ///
+    /// This is the sequential half of loading an object (it mutates the global
+    /// symbol table); the expensive parsing half is [`parse_object`], which runs
+    /// in parallel. Objects are merged in a deterministic order (command-line
+    /// order, then archive-load order), so the output does not depend on thread timing.
+    fn merge_object(&mut self, p: ParsedObject) -> Result<()> {
+        let ParsedObject {
+            name,
+            obj,
+            mut sections,
+            mut obj_syms,
+            externals,
+            selection,
+            assoc,
+            leader,
+            directives,
+        } = p;
         self.check_machine(&name, obj.machine)?;
         let file_id = self.files.next_id();
         let corrupt = |e: oxld_coff::ParseError| err!(name, 1107, "invalid or corrupt file: {e}");
-
-        // --- Sections -------------------------------------------------------
-        let mut sections = Vec::with_capacity(obj.sections.len());
-        let mut directives = None;
-        for h in &obj.sections {
-            let data = obj.section_data(h).map_err(corrupt)?;
-            if h.name == ".drectve" {
-                directives = Some(data);
-            }
-            let discard = h.characteristics & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO) != 0
-                || is_discarded_section_name(h.name);
-            sections.push(InputSection {
-                name: h.name,
-                data,
-                size: h.size_of_raw_data,
-                characteristics: h.characteristics,
-                align: section_alignment(h.characteristics),
-                live: !discard,
-                chunk: ChunkId::NONE,
-            });
-        }
-
-        // --- Symbols, pass A: find COMDAT info and leaders -------------------
-        //
-        // For each COMDAT section the symbol table contains:
-        //   1. a *section definition* symbol (STATIC, same name as the section,
-        //      with an aux record holding the selection kind), then
-        //   2. the *COMDAT leader* symbol: the first other symbol in that section,
-        //      e.g. `?foo@@YAXXZ`. Its name decides which copy wins.
-        let syms: Vec<_> = obj.symbols().collect::<Result<_, _>>().map_err(corrupt)?;
         let nsec = sections.len();
-        let mut selection = vec![0u8; nsec]; // 0 = not a COMDAT (or no info yet)
-        let mut assoc = vec![0u32; nsec];
-        let mut leader = vec![u32::MAX; nsec];
-        for s in &syms {
-            if s.section_number <= 0 || s.section_number as usize > nsec {
-                continue;
-            }
-            // `section_number > 0` was checked just above, so `- 1` cannot wrap.
-            let sec = (s.section_number as usize).wrapping_sub(1);
-            if sections[sec].characteristics & IMAGE_SCN_LNK_COMDAT == 0 {
-                continue;
-            }
-            if selection[sec] == 0 && s.storage_class == sym_class::STATIC && s.number_of_aux > 0 {
-                if let Some(aux) = obj.section_definition_aux(s).map_err(corrupt)? {
-                    selection[sec] = aux.selection;
-                    assoc[sec] = aux.number;
-                }
-            } else if selection[sec] != 0 && leader[sec] == u32::MAX {
-                leader[sec] = s.index;
-            }
-        }
 
         // --- Pass B: decide which COMDAT sections survive --------------------
         let mut comdat_leader_of = FxHashMap::default(); // symbol index -> section
@@ -512,17 +430,18 @@ impl Linker {
             }
         }
 
-        // --- Pass D: all other symbols ---------------------------------------
-        let mut obj_syms = vec![ObjSym::None; obj.num_symbols as usize];
-        for s in &syms {
-            let idx = s.index as usize;
-            match (s.storage_class, s.section_number) {
+        // --- Pass D: external symbols -----------------------------------------
+        //
+        // Local symbols were already resolved into `obj_syms` by `parse_object`
+        // (in parallel); only names visible to other files are handled here.
+        for e in &externals {
+            let (id, _) = self.symtab.intern_hashed(e.name, e.hash);
+            obj_syms[e.index as usize] = ObjSym::Global(id);
+            match (e.storage_class, e.section_number) {
                 (sym_class::EXTERNAL, n) if n > 0 => {
-                    let (id, _) = self.symtab.intern(s.name);
-                    obj_syms[idx] = ObjSym::Global(id);
                     // `n > 0` by the match guard: no wrap.
                     let sec = (n as usize).wrapping_sub(1);
-                    if comdat_leader_of.contains_key(&s.index) || sec >= nsec || !sections[sec].live
+                    if comdat_leader_of.contains_key(&e.index) || sec >= nsec || !sections[sec].live
                     {
                         continue;
                     }
@@ -531,64 +450,45 @@ impl Linker {
                     let kind = SymKind::Defined {
                         file: file_id,
                         section: SectionNumber(n as u32),
-                        value: s.value,
+                        value: e.value,
                         comdat,
                     };
                     self.define(id, kind, &name);
                 }
-                (sym_class::EXTERNAL, 0) => {
-                    let (id, _) = self.symtab.intern(s.name);
-                    obj_syms[idx] = ObjSym::Global(id);
-                    if s.value > 0 {
-                        // Common symbol: value = size.
-                        let sym = self.symtab.get_mut(id);
-                        match sym.kind {
-                            SymKind::Undefined | SymKind::Lazy { .. } => {
-                                sym.kind = SymKind::Common {
-                                    file: file_id,
-                                    size: s.value,
-                                }
+                (sym_class::EXTERNAL, 0) if e.value > 0 => {
+                    // Common symbol: value = size. The largest size wins.
+                    let sym = self.symtab.get_mut(id);
+                    match sym.kind {
+                        SymKind::Undefined | SymKind::Lazy { .. } => {
+                            sym.kind = SymKind::Common {
+                                file: file_id,
+                                size: e.value,
                             }
-                            SymKind::Common { size, .. } if size < s.value => {
-                                sym.kind = SymKind::Common {
-                                    file: file_id,
-                                    size: s.value,
-                                }
-                            }
-                            _ => {}
                         }
-                    } else {
-                        self.reference(id);
+                        SymKind::Common { size, .. } if size < e.value => {
+                            sym.kind = SymKind::Common {
+                                file: file_id,
+                                size: e.value,
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                (sym_class::EXTERNAL, 0) => self.reference(id),
                 (sym_class::EXTERNAL, IMAGE_SYM_ABSOLUTE) => {
-                    let (id, _) = self.symtab.intern(s.name);
-                    obj_syms[idx] = ObjSym::Global(id);
                     let kind = SymKind::Absolute {
-                        value: s.value as u64,
+                        value: e.value as u64,
                         linker_defined: false,
                     };
                     self.define(id, kind, &name);
                 }
                 (sym_class::WEAK_EXTERNAL, _) => {
-                    // "Use `s.name` if someone defines it, else the tag symbol."
-                    let aux = obj.weak_external_aux(s).map_err(corrupt)?;
-                    let tag = obj.symbol(aux.tag_index).map_err(corrupt)?;
-                    let (id, _) = self.symtab.intern(s.name);
-                    obj_syms[idx] = ObjSym::Global(id);
+                    // "Use `e.name` if someone defines it, else the tag symbol."
                     let sym = self.symtab.get_mut(id);
                     if sym.alias.is_none() {
-                        sym.alias = Some(tag.name);
+                        sym.alias = e.weak_tag;
                     }
                 }
-                (sym_class::STATIC | sym_class::LABEL, n) if n > 0 => {
-                    // `n > 0` (match guard), so the `as u32` cast is exact.
-                    obj_syms[idx] = ObjSym::Local {
-                        section: SectionNumber(n as u32),
-                        value: s.value,
-                    };
-                }
-                (sym_class::STATIC, IMAGE_SYM_ABSOLUTE) => obj_syms[idx] = ObjSym::Abs(s.value),
                 _ => {}
             }
         }
@@ -601,8 +501,6 @@ impl Linker {
         });
 
         if let Some(d) = directives {
-            let text = crate::cmdline::decode_text(d);
-            let d = Directives::parse(&name, &text)?;
             self.apply_directives(&name, d)?;
         }
         Ok(())
@@ -681,8 +579,12 @@ impl Linker {
         if inputs.is_empty() {
             bail!("LINK", 1561, "no input files specified");
         }
-        for path in &inputs {
-            self.add_input(path)?;
+        // Open, map and parse every input in parallel, then merge in command-line order.
+        let lib_dirs = &self.lib_dirs;
+        let loaded: Vec<Result<Loaded>> =
+            inputs.par_iter().map(|p| load_input(lib_dirs, p)).collect();
+        for l in loaded {
+            self.merge_loaded(l?)?;
         }
         self.config.inputs = inputs;
         if self.machine == Machine::Unknown {
@@ -786,23 +688,30 @@ impl Linker {
     /// load queued archive members, add default libraries, follow weak aliases.
     pub fn resolve(&mut self) -> Result<()> {
         loop {
-            while let Some((a, m)) = self.queue.pop_front() {
-                self.load_member(a, m)?;
-            }
+            self.load_queued_members()?;
             if !self.pending_default_libs.is_empty() {
+                // Find, map and index all newly requested default libraries in parallel.
+                let mut libs = Vec::new();
                 for lib in std::mem::take(&mut self.pending_default_libs) {
                     let norm = normalize_lib_name(&lib);
-                    if self.config.is_default_lib_excluded(&lib) || !self.added_libs.insert(norm) {
-                        continue;
+                    if !self.config.is_default_lib_excluded(&lib) && self.added_libs.insert(norm) {
+                        libs.push(lib);
                     }
-                    let Some(path) = self.find_lib(&lib) else {
-                        bail!("LINK", 1104, "cannot open file '{lib}'");
-                    };
-                    let data = read_file(&path)?;
-                    if self.config.verbose {
+                }
+                let lib_dirs = &self.lib_dirs;
+                let loaded: Vec<Result<Loaded>> = libs
+                    .par_iter()
+                    .map(|lib| match find_lib(lib_dirs, lib) {
+                        Some(path) => load_input(lib_dirs, &path),
+                        None => Err(err!("LINK", 1104, "cannot open file '{lib}'")),
+                    })
+                    .collect();
+                for l in loaded {
+                    let l = l?;
+                    if let (true, Loaded::Archive { path, .. }) = (self.config.verbose, &l) {
                         eprintln!("Searching {}", path.display());
                     }
-                    self.add_archive(path, data)?;
+                    self.merge_loaded(l)?;
                 }
                 continue;
             }
@@ -826,6 +735,249 @@ impl Linker {
             }
         }
     }
+}
+
+/// Finds a library file the way link.exe does: as given (relative to the
+/// current directory), then in each of `lib_dirs` (`/LIBPATH` dirs, then `LIB`).
+///
+/// e.g. `kernel32` => `C:\Program Files (x86)\Windows Kits\10\lib\...\um\x64\kernel32.lib`.
+pub fn find_lib(lib_dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    let mut names = vec![PathBuf::from(name)];
+    if Path::new(name).extension().is_none() {
+        names.push(PathBuf::from(format!("{name}.lib")));
+    }
+    if let Some(n) = names.iter().find(|n| n.is_file()) {
+        return Some(n.clone());
+    }
+    // Absolute paths are not searched in library directories.
+    if Path::new(name).is_absolute() {
+        return None;
+    }
+    lib_dirs
+        .iter()
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|p| p.is_file())
+}
+
+/// An input file after the parallel read/parse step, ready to be merged.
+enum Loaded {
+    Archive {
+        path: PathBuf,
+        ar: Archive<'static>,
+    },
+    /// Boxed: `ParsedObject` is much larger than the other variants.
+    Object(Box<ParsedObject>),
+    Import {
+        display: String,
+        imp: ImportObject<'static>,
+    },
+}
+
+/// Reads and parses one command-line input (no shared state: runs in parallel).
+fn load_input(lib_dirs: &[PathBuf], path: &Path) -> Result<Loaded> {
+    let is_lib = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lib"));
+    let resolved = if is_lib {
+        find_lib(lib_dirs, &path.to_string_lossy())
+    } else {
+        None
+    };
+    let path = match resolved {
+        Some(p) => p,
+        None if path.extension().is_none() => path.with_extension("obj"),
+        None => path.to_path_buf(),
+    };
+    let data = read_file(&path)?;
+    let display = path.display().to_string();
+    if archive::is_archive(data) {
+        let ar = Archive::parse(data)
+            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+        return Ok(Loaded::Archive { path, ar });
+    }
+    if import::is_import_object(data) {
+        let imp = ImportObject::parse(data)
+            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+        return Ok(Loaded::Import { display, imp });
+    }
+    let ext_is = |x: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(x));
+    if ext_is("res") {
+        bail!(display, 1107, "resource files (.res) are not supported yet");
+    }
+    if ext_is("def") {
+        bail!(
+            display,
+            1107,
+            "module-definition files (.def) are not supported yet"
+        );
+    }
+    Ok(Loaded::Object(Box::new(parse_object(display, data)?)))
+}
+
+/// Parses one archive member (no shared state: runs in parallel).
+fn load_member(ar: &ArchiveFile, member_off: u32) -> Result<Loaded> {
+    let member = ar
+        .ar
+        .member_at(member_off)
+        .map_err(|e| err!(ar.path.display(), 1107, "invalid or corrupt file: {e}"))?;
+    let lib = ar.path.file_name().unwrap_or_default().to_string_lossy();
+    let display = format!("{lib}({})", member.name);
+    if import::is_import_object(member.data) {
+        let imp = ImportObject::parse(member.data)
+            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+        Ok(Loaded::Import { display, imp })
+    } else {
+        Ok(Loaded::Object(Box::new(parse_object(
+            display,
+            member.data,
+        )?)))
+    }
+}
+
+/// An external symbol record, pre-digested for [`Linker::merge_object`].
+struct ExtSym {
+    /// Symbol table index.
+    index: u32,
+    name: &'static str,
+    /// `hash_name(name)`, computed on a worker thread.
+    hash: u64,
+    value: u32,
+    section_number: i32,
+    storage_class: u8,
+    /// For weak externals: the fallback symbol's name.
+    weak_tag: Option<&'static str>,
+}
+
+/// An object file parsed without touching any shared state, so many can be
+/// parsed in parallel (see [`Linker::merge_object`] for the sequential half).
+pub(crate) struct ParsedObject {
+    name: String,
+    obj: ObjectFile<'static>,
+    sections: Vec<InputSection>,
+    /// Per symbol-table index: locals already resolved; externals are filled in at merge time.
+    obj_syms: Vec<ObjSym>,
+    /// External (and weak external) symbols, with precomputed name hashes.
+    externals: Vec<ExtSym>,
+    /// Per section: COMDAT selection (0 = not a COMDAT).
+    selection: Vec<u8>,
+    /// Per section: associated section number for `ASSOCIATIVE` COMDATs.
+    assoc: Vec<u32>,
+    /// Per section: symbol index of the COMDAT leader, or `u32::MAX`.
+    leader: Vec<u32>,
+    /// Parsed `.drectve` contents.
+    directives: Option<Directives>,
+}
+
+/// Parses an object file: sections, symbols, COMDAT info and directives.
+pub(crate) fn parse_object(name: String, data: &'static [u8]) -> Result<ParsedObject> {
+    let obj =
+        ObjectFile::parse(data).map_err(|e| err!(name, 1107, "invalid or corrupt file: {e}"))?;
+    let corrupt = |e: oxld_coff::ParseError| err!(name, 1107, "invalid or corrupt file: {e}");
+
+    // --- Sections -------------------------------------------------------
+    let mut sections = Vec::with_capacity(obj.sections.len());
+    let mut directives = None;
+    for h in &obj.sections {
+        let data = obj.section_data(h).map_err(corrupt)?;
+        if h.name == ".drectve" {
+            directives = Some(data);
+        }
+        let discard = h.characteristics & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO) != 0
+            || is_discarded_section_name(h.name);
+        sections.push(InputSection {
+            name: h.name,
+            data,
+            size: h.size_of_raw_data,
+            characteristics: h.characteristics,
+            align: section_alignment(h.characteristics),
+            live: !discard,
+            chunk: ChunkId::NONE,
+        });
+    }
+
+    // --- Symbols, pass A: find COMDAT info and leaders -------------------
+    //
+    // For each COMDAT section the symbol table contains:
+    //   1. a *section definition* symbol (STATIC, same name as the section,
+    //      with an aux record holding the selection kind), then
+    //   2. the *COMDAT leader* symbol: the first other symbol in that section,
+    //      e.g. `?foo@@YAXXZ`. Its name decides which copy wins.
+    let syms: Vec<_> = obj.symbols().collect::<Result<_, _>>().map_err(corrupt)?;
+    let nsec = sections.len();
+    let mut selection = vec![0u8; nsec]; // 0 = not a COMDAT (or no info yet)
+    let mut assoc = vec![0u32; nsec];
+    let mut leader = vec![u32::MAX; nsec];
+    for s in &syms {
+        if s.section_number <= 0 || s.section_number as usize > nsec {
+            continue;
+        }
+        // `section_number > 0` was checked just above, so `- 1` cannot wrap.
+        let sec = (s.section_number as usize).wrapping_sub(1);
+        if sections[sec].characteristics & IMAGE_SCN_LNK_COMDAT == 0 {
+            continue;
+        }
+        if selection[sec] == 0 && s.storage_class == sym_class::STATIC && s.number_of_aux > 0 {
+            if let Some(aux) = obj.section_definition_aux(s).map_err(corrupt)? {
+                selection[sec] = aux.selection;
+                assoc[sec] = aux.number;
+            }
+        } else if selection[sec] != 0 && leader[sec] == u32::MAX {
+            leader[sec] = s.index;
+        }
+    }
+
+    let directives = match directives {
+        Some(d) => Some(Directives::parse(&name, &crate::cmdline::decode_text(d))?),
+        None => None,
+    };
+    // Locals are file-private, so they are resolved here, in parallel. Externals
+    // need the global symbol table: collect them (with their name hash, the
+    // costly part of a hash lookup) for the sequential merge.
+    let mut obj_syms = vec![ObjSym::None; obj.num_symbols as usize];
+    let mut externals = Vec::new();
+    for s in &syms {
+        match (s.storage_class, s.section_number) {
+            (sym_class::EXTERNAL, _) | (sym_class::WEAK_EXTERNAL, _) => {
+                let weak_tag = if s.storage_class == sym_class::WEAK_EXTERNAL {
+                    let aux = obj.weak_external_aux(s).map_err(corrupt)?;
+                    Some(obj.symbol(aux.tag_index).map_err(corrupt)?.name)
+                } else {
+                    None
+                };
+                externals.push(ExtSym {
+                    index: s.index,
+                    name: s.name,
+                    hash: crate::symtab::hash_name(s.name),
+                    value: s.value,
+                    section_number: s.section_number,
+                    storage_class: s.storage_class,
+                    weak_tag,
+                });
+            }
+            (sym_class::STATIC | sym_class::LABEL, n) if n > 0 => {
+                // `n > 0` (match guard), so the `as u32` cast is exact.
+                obj_syms[s.index as usize] = ObjSym::Local {
+                    section: SectionNumber(n as u32),
+                    value: s.value,
+                };
+            }
+            (sym_class::STATIC, IMAGE_SYM_ABSOLUTE) => {
+                obj_syms[s.index as usize] = ObjSym::Abs(s.value)
+            }
+            _ => {}
+        }
+    }
+    Ok(ParsedObject {
+        name,
+        obj,
+        sections,
+        obj_syms,
+        externals,
+        selection,
+        assoc,
+        leader,
+        directives,
+    })
 }
 
 /// Sections that never go into the image.

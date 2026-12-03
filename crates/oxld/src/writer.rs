@@ -408,9 +408,11 @@ pub fn write(lk: &Linker, layout: &Layout, path: &Path, entry: Addr) -> Result<(
     let buf: &mut [u8] = &mut map;
 
     let result = write_into(lk, layout, buf, entry);
-    if result.is_ok() {
-        map.flush().map_err(open_err)?;
-    } else {
+    // No `flush()`: forcing the data to disk synchronously costs milliseconds
+    // and is unnecessary. The OS writes the mapped pages back on its own, and
+    // other processes see the data immediately through the page cache
+    // (link.exe and mold do not fsync either).
+    if result.is_err() {
         drop(map);
         drop(file);
         let _ = std::fs::remove_file(path); // like link.exe: no half-written output

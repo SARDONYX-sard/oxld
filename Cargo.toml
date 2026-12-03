@@ -16,6 +16,7 @@ resolver = "3"
 [workspace.dependencies]
 oxld_coff = { path = "crates/oxld_coff" }
 
+hashbrown = { version = "0.16", default-features = false, features = ["inline-more"] }
 memmap2 = "0.9"
 rayon = "1.10"
 rustc-hash = "2"

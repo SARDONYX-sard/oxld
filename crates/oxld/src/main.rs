@@ -96,6 +96,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut lk = Linker::new(config);
     lk.define_linker_symbols();
     lk.add_inputs()?;
+    t.phase("read inputs");
     lk.infer_entry_and_subsystem()?;
     lk.resolve()?;
     if !lk.errors.is_empty() {
@@ -110,9 +111,10 @@ fn run(args: Vec<String>) -> Result<()> {
     t.phase("scan");
 
     let mut layout = layout::layout(&mut lk, &referenced)?;
+    t.phase("layout");
     let relocs = writer::build_base_relocs(&lk, &layout)?;
     layout.add_reloc_section(relocs)?;
-    t.phase("layout");
+    t.phase("base relocs");
 
     let out = lk.config.out.clone().unwrap_or_else(|| default_output(&lk));
     let entry = match lk.entry {
@@ -122,6 +124,11 @@ fn run(args: Vec<String>) -> Result<()> {
     writer::write(&lk, &layout, &out, entry)?;
     t.phase("write");
     t.total();
+    // Skip running destructors for the (large) link state: the process is about
+    // to exit and the OS reclaims everything at once. Freeing hundreds of
+    // thousands of allocations one by one would only add time (mold does the same).
+    std::mem::forget(layout);
+    std::mem::forget(lk);
     Ok(())
 }
 

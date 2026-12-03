@@ -35,12 +35,13 @@ use oxld_coff::consts::{
 use rustc_hash::FxHashMap;
 
 use crate::error::Result;
-use crate::ids::{ChunkId, FileId, IndexVec, SectionNumber, SymId};
+use crate::ids::{ChunkId, FileId, Idx, IndexVec, SectionNumber, SymId};
 use crate::imports::ImportTables;
 use crate::imports::NO_OFFSET;
 use crate::resolve::{Linker, ObjSym};
 use crate::symtab::SymKind;
 use crate::{bail, err};
+use rayon::prelude::*;
 
 /// Memory page size: sections start on a page boundary in memory (`SectionAlignment`).
 pub const SECTION_ALIGN: u32 = 0x1000;
@@ -139,35 +140,62 @@ pub enum Addr {
 ///
 /// Returns `referenced[sym_id]`.
 pub fn scan_references(lk: &mut Linker) -> Result<IndexVec<SymId, bool>> {
-    let mut referenced = IndexVec::from_vec(vec![false; lk.symtab.syms.len()]);
-    // First referencing file per undefined symbol (`NONE` = a root), for the error message.
-    let mut undefined: FxHashMap<SymId, FileId> = FxHashMap::default();
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-    for (fi, f) in lk.files.iter_enumerated() {
-        for (si, sec) in f.sections.iter().enumerate() {
-            if !sec.live {
-                continue;
-            }
-            let hdr = &f.obj.sections[si];
-            let relocs = f
-                .obj
-                .relocations(hdr)
-                .map_err(|e| err!(f.name, 1107, "invalid or corrupt file: {e}"))?;
-            for r in relocs {
-                let Some(ObjSym::Global(id)) = f.syms.get(r.symbol_index as usize).copied() else {
+    // Files are scanned in parallel; "referenced" flags are set with atomic
+    // stores (any thread may mark any symbol, and `true` is the only value
+    // ever written, so `Relaxed` ordering is enough).
+    let flags: Vec<AtomicBool> = (0..lk.symtab.syms.len())
+        .map(|_| AtomicBool::new(false))
+        .collect();
+    let is_undef = |id: SymId| {
+        matches!(
+            lk.symtab.get(id).kind,
+            SymKind::Undefined | SymKind::Lazy { .. }
+        )
+    };
+
+    let per_file: Vec<Vec<(SymId, FileId)>> = lk
+        .files
+        .as_slice()
+        .par_iter()
+        .enumerate()
+        .map(|(fi, f)| -> Result<Vec<(SymId, FileId)>> {
+            let fi = FileId::from_usize(fi);
+            let mut undefined = Vec::new();
+            for (si, sec) in f.sections.iter().enumerate() {
+                if !sec.live {
                     continue;
-                };
-                let target = lk.symtab.resolve_alias(id);
-                referenced[id] = true;
-                referenced[target] = true;
-                if matches!(
-                    lk.symtab.get(target).kind,
-                    SymKind::Undefined | SymKind::Lazy { .. }
-                ) {
-                    undefined.entry(id).or_insert(fi);
+                }
+                let hdr = &f.obj.sections[si];
+                let relocs = f
+                    .obj
+                    .relocations(hdr)
+                    .map_err(|e| err!(f.name, 1107, "invalid or corrupt file: {e}"))?;
+                for r in relocs {
+                    let Some(ObjSym::Global(id)) = f.syms.get(r.symbol_index as usize).copied()
+                    else {
+                        continue;
+                    };
+                    let target = lk.symtab.resolve_alias(id);
+                    flags[id.index()].store(true, Relaxed);
+                    flags[target.index()].store(true, Relaxed);
+                    if is_undef(target) {
+                        undefined.push((id, fi));
+                    }
                 }
             }
-        }
+            Ok(undefined)
+        })
+        .collect::<Result<_>>()?;
+
+    let mut referenced: IndexVec<SymId, bool> =
+        IndexVec::from_vec(flags.into_iter().map(AtomicBool::into_inner).collect());
+    // First referencing file per undefined symbol (`NONE` = a root), for the error message.
+    // Iterating files in order keeps the message deterministic.
+    let mut undefined: FxHashMap<SymId, FileId> = FxHashMap::default();
+    for (id, fi) in per_file.into_iter().flatten() {
+        undefined.entry(id).or_insert(fi);
     }
     for &id in &lk.roots {
         let target = lk.symtab.resolve_alias(id);
@@ -388,8 +416,17 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
     }
     let mut sections: Vec<OutputSection> = Vec::new();
     let mut index: FxHashMap<String, usize> = FxHashMap::default();
+    // Cache: input section name (e.g. `.text$mn`) -> output section index. Many
+    // thousands of chunks share a handful of names, so this avoids recomputing
+    // the merge rules and allocating a `String` per chunk.
+    let mut by_input_name: FxHashMap<&'static str, usize> = FxHashMap::default();
     let mut or_chars: Vec<u32> = Vec::new();
     for (ci, c) in chunks.iter_enumerated() {
+        if let Some(&si) = by_input_name.get(c.name) {
+            sections[si].chunks.push(ci);
+            or_chars[si] |= c.characteristics;
+            continue;
+        }
         let name = output_section_name(c.name, &merges);
         let si = *index.entry(name.to_string()).or_insert_with(|| {
             sections.push(OutputSection {
@@ -406,17 +443,21 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
             // Just pushed, so len >= 1: `wrapping_sub` never wraps.
             sections.len().wrapping_sub(1)
         });
+        by_input_name.insert(c.name, si);
         sections[si].chunks.push(ci);
         or_chars[si] |= c.characteristics;
     }
     for (s, &c) in sections.iter_mut().zip(&or_chars) {
         s.characteristics = output_characteristics(&s.name, c);
-        // 3. Sort: initialized before uninitialized, then by full input section name.
+    }
+    // 3. Sort: initialized before uninitialized, then by full input section name.
+    // Stable sort keeps command-line order for equal names. Sections sort in parallel.
+    sections.par_iter_mut().for_each(|s| {
         s.chunks.sort_by_key(|&ci| {
             let c = &chunks[ci];
             (c.is_uninit(), c.name)
         });
-    }
+    });
     // Drop empty sections, then order sections like link.exe.
     sections.retain(|s| s.chunks.iter().any(|&ci| chunks[ci].size > 0));
     sections.sort_by_key(|s| section_rank(&s.name, s.characteristics)); // stable
