@@ -24,6 +24,7 @@ mod gc;
 mod ids;
 mod imports;
 mod layout;
+mod pdb;
 mod resolve;
 mod resources;
 mod symtab;
@@ -135,9 +136,13 @@ fn run(args: Vec<String>) -> Result<()> {
         Some(id) => layout.global_addr(&lk, id),
         None => layout::Addr::Undefined,
     };
-    writer::write(&lk, &layout, &out, entry)?;
+    let guid = writer::write(&lk, &layout, &out, entry)?;
     exports::write_import_library(&lk, &out)?;
     t.phase("write");
+    if let Some(guid) = guid {
+        pdb::write(&lk, &layout, guid)?;
+        t.phase("pdb");
+    }
     t.total();
     // Skip running destructors for the (large) link state: the process is about
     // to exit and the OS reclaims everything at once. Freeing hundreds of

@@ -413,6 +413,52 @@ fn res_input_side_by_side_manifest_and_def_input() {
     assert_eq!(run(&dir.path().join("r.exe")).status.code(), Some(0));
 }
 
+/// `/DEBUG` writes a PDB (an MSF file) and a debug directory whose RSDS
+/// record names it (`/PDBALTPATH` expanded) with the PDB's GUID. With
+/// `/Brepro`, image and PDB are byte-identical across links.
+#[test]
+fn debug_writes_pdb_and_debug_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xb8, 42, 0, 0, 0, 0xc3]);
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    write(dir.path(), "min.obj", &b.build());
+
+    let args = [
+        "/ENTRY:start",
+        "/SUBSYSTEM:CONSOLE",
+        "/DEBUG",
+        "/Brepro",
+        "/PDB:sym.pdb",
+        "/PDBALTPATH:%_PDB%",
+        "min.obj",
+    ];
+    link_ok(dir.path(), &args);
+    let exe = std::fs::read(dir.path().join("min.exe")).unwrap();
+    let pdb = std::fs::read(dir.path().join("sym.pdb")).unwrap();
+    assert!(pdb.starts_with(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"));
+    assert_eq!(pdb.len() % 4096, 0);
+
+    // RSDS, GUID[16], Age 1, "sym.pdb\0"
+    let at = exe
+        .windows(4)
+        .position(|w| w == b"RSDS")
+        .expect("RSDS record");
+    let guid = &exe[at + 4..at + 20];
+    assert_eq!(&exe[at + 20..at + 24], &1u32.to_le_bytes());
+    assert_eq!(&exe[at + 24..at + 32], b"sym.pdb\0");
+    assert_ne!(guid, &[0u8; 16], "/Brepro GUID is a content hash");
+    assert!(
+        pdb.windows(16).any(|w| w == guid),
+        "the PDB info stream carries the same GUID"
+    );
+    assert_eq!(run(&dir.path().join("min.exe")).status.code(), Some(42));
+
+    link_ok(dir.path(), &args);
+    assert_eq!(std::fs::read(dir.path().join("min.exe")).unwrap(), exe);
+    assert_eq!(std::fs::read(dir.path().join("sym.pdb")).unwrap(), pdb);
+}
+
 #[test]
 fn undefined_symbol_is_lnk2019() {
     let dir = tempfile::tempdir().unwrap();
@@ -757,6 +803,41 @@ fn normalized_rsrc(image: &[u8]) -> Vec<u8> {
         }
     }
     r
+}
+
+/// A `cl /Z7` program linked with `/DEBUG` asks dbghelp.dll (the library
+/// behind debuggers' and Rust's backtraces) about itself: the PDB must load
+/// and resolve a function name, its source line and global/static variables.
+#[test]
+fn msvc_pdb_symbols_and_lines() {
+    let Some(env) = msvc_env() else {
+        eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(fixtures.join("pdb_main.c"), dir.path().join("pdb_main.c")).unwrap();
+    msvc(
+        env,
+        dir.path(),
+        "cl.exe",
+        &["/nologo", "/c", "/Z7", "/Od", "pdb_main.c"],
+    );
+    let oxld = env!("CARGO_BIN_EXE_oxld");
+    msvc(
+        env,
+        dir.path(),
+        oxld,
+        &["/nologo", "/DEBUG", "pdb_main.obj", "dbghelp.lib"],
+    );
+    let out = run(&dir.path().join("pdb_main.exe"));
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        text,
+        "symtype 3 lines 1\nsym helper+1\nline pdb_main.c:9\nvar global_value\nstatic static_counter\n5\n",
+        "3 = SymPdb"
+    );
 }
 
 /// `.res` input and `/MANIFEST:EMBED`: the program finds every resource,

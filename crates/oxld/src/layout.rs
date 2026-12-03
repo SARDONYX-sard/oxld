@@ -67,6 +67,8 @@ pub enum ChunkSource {
     Exports,
     /// The resource tree built from `.res` inputs and the manifest (`.rsrc`).
     Resources,
+    /// The debug directory and CodeView record pointing at the PDB (`/DEBUG`).
+    DebugDirectory,
 }
 
 /// The unit of layout: a contiguous block placed in an output section.
@@ -123,6 +125,11 @@ pub struct Layout {
     pub edata_chunk: ChunkId,
     /// Resource tree (`.rsrc`), if there are `.res` inputs or an embedded manifest.
     pub resources: Option<crate::resources::ResourceTable>,
+    /// Debug directory (PDB name and GUID) and its chunk, with `/DEBUG`.
+    pub debug_dir: Option<crate::pdb::DebugDirectory>,
+    pub debug_chunk: ChunkId,
+    /// `TimeDateStamp` of the image: seconds since 1970, or 0 with `/Brepro`.
+    pub timestamp: u32,
     /// Size of all headers, rounded to `FILE_ALIGN`.
     pub headers_size: u32,
     pub image_size: u32,
@@ -456,6 +463,20 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         });
     }
 
+    let debug_dir = crate::pdb::DebugDirectory::for_link(lk);
+    let mut debug_chunk = ChunkId::NONE;
+    if let Some(d) = &debug_dir {
+        debug_chunk = chunks.push(Chunk {
+            source: ChunkSource::DebugDirectory,
+            name: ".rdata$zzzdbg", // after other read-only data, like link.exe
+            size: d.size(),
+            align: 4,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            rva: 0,
+            file_off: 0,
+        });
+    }
+
     // 2. Group chunks into output sections.
     let mut merges = lk.merges.clone();
     for (from, to) in [
@@ -562,6 +583,16 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         exports,
         edata_chunk,
         resources,
+        debug_dir,
+        debug_chunk,
+        timestamp: if lk.config.brepro {
+            0
+        } else {
+            // Seconds since 1970 as u32 (overflows in 2106).
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as u32)
+        },
         headers_size,
         image_size: rva,
         file_size: file_off,
@@ -573,6 +604,20 @@ impl Layout {
     /// RVA where the next section would start (after the current last one).
     fn next_rva(&self) -> u32 {
         self.image_size
+    }
+
+    /// 1-based index of the output section containing `rva` and that section's
+    /// RVA, e.g. for `SECTION`/`SECREL` relocations and PDB addresses.
+    /// Binary search: sections are sorted by RVA.
+    pub fn section_of(&self, rva: u32) -> Option<(u16, u32)> {
+        let i = self
+            .sections
+            .partition_point(|s| s.rva <= rva)
+            .checked_sub(1)?;
+        let s = &self.sections[i];
+        // `rva >= s.rva` by the partition point, so the subtraction cannot wrap.
+        (rva.wrapping_sub(s.rva) < s.virtual_size.max(1))
+            .then(|| ((i as u16).wrapping_add(1), s.rva))
     }
 
     /// Resolves a global symbol to an address.

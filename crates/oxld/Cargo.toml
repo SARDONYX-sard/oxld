@@ -20,6 +20,7 @@ hashbrown = { workspace = true }
 memmap2 = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
+xxhash-rust = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

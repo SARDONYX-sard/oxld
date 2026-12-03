@@ -17,7 +17,6 @@
 //! Try `dumpbin /headers hello.exe` to see each field of a real image.
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxld_coff::bytes::{put_u16, put_u32, put_u64};
 use oxld_coff::consts::{
@@ -43,9 +42,9 @@ const SECTION_HEADERS_OFF: usize = 0x188;
 // ---------------------------------------------------------------------------
 
 /// Context needed to compute relocated values.
-struct RelocCtx<'a> {
-    lk: &'a Linker,
-    layout: &'a Layout,
+pub(crate) struct RelocCtx<'a> {
+    pub lk: &'a Linker,
+    pub layout: &'a Layout,
 }
 
 impl RelocCtx<'_> {
@@ -62,16 +61,13 @@ impl RelocCtx<'_> {
 
     /// 1-based index of the output section containing `rva` (for `SECTION` relocs),
     /// and that section's RVA (for `SECREL`).
-    fn section_of(&self, rva: u32) -> Option<(u16, u32)> {
-        self.layout.sections.iter().enumerate().find_map(|(i, s)| {
-            // wrapping_sub: `rva >= s.rva` is checked first, so no underflow.
-            (rva >= s.rva && rva.wrapping_sub(s.rva) < s.virtual_size.max(1))
-                .then(|| ((i as u16).wrapping_add(1), s.rva))
-        })
+    pub fn section_of(&self, rva: u32) -> Option<(u16, u32)> {
+        self.layout.section_of(rva)
     }
 
     /// Patches all relocations of one input section into `out` (the chunk's bytes).
-    fn apply(&self, file: FileId, index: u32, chunk_rva: u32, out: &mut [u8]) -> Result<()> {
+    /// Also used for `.debug$S` sections, which have no chunk (`chunk_rva` 0).
+    pub fn apply(&self, file: FileId, index: u32, chunk_rva: u32, out: &mut [u8]) -> Result<()> {
         let f = &self.lk.files[file];
         let hdr = &f.obj.sections[index as usize];
         let corrupt = |e: oxld_coff::ParseError| err!(f.name, 1107, "invalid or corrupt file: {e}");
@@ -392,7 +388,9 @@ fn dos_header() -> [u8; 0x80] {
 }
 
 /// Writes the image to `path`.
-pub fn write(lk: &Linker, layout: &Layout, path: &Path, entry: Addr) -> Result<()> {
+/// Writes the image. Returns the PDB GUID actually recorded in it (with
+/// `/Brepro` it is a hash of the image, known only after writing), if any.
+pub fn write(lk: &Linker, layout: &Layout, path: &Path, entry: Addr) -> Result<Option<[u8; 16]>> {
     let open_err =
         |e: std::io::Error| err!("LINK", 1104, "cannot open file '{}': {e}", path.display());
     let file = std::fs::OpenOptions::new()
@@ -420,7 +418,12 @@ pub fn write(lk: &Linker, layout: &Layout, path: &Path, entry: Addr) -> Result<(
     result
 }
 
-fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Result<()> {
+fn write_into(
+    lk: &Linker,
+    layout: &Layout,
+    buf: &mut [u8],
+    entry: Addr,
+) -> Result<Option<[u8; 16]>> {
     // --- Section contents (parallel) -----------------------------------------
     // Code sections are padded with `int3` (0xCC) so stray jumps trap.
     for s in &layout.sections {
@@ -496,6 +499,12 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
                     }
                     Ok(())
                 }
+                ChunkSource::DebugDirectory => {
+                    if let Some(d) = &layout.debug_dir {
+                        d.write(out, c.rva, c.file_off, layout.timestamp);
+                    }
+                    Ok(())
+                }
                 ChunkSource::Common(_) => Ok(()),
             }
         })?;
@@ -503,7 +512,22 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
     sort_exception_table(layout, buf);
 
     // --- Headers ----------------------------------------------------------------
-    write_headers(lk, layout, buf, entry)
+    write_headers(lk, layout, buf, entry)?;
+
+    // --- PDB signature ------------------------------------------------------------
+    let Some(d) = &layout.debug_dir else {
+        return Ok(None);
+    };
+    if !lk.config.brepro {
+        return Ok(Some(d.guid));
+    }
+    // Reproducible build: the GUID is a hash of the image (written with a zero
+    // GUID), so identical inputs give identical outputs, yet a changed image
+    // gets a new GUID and never matches a stale PDB.
+    let guid = crate::pdb::content_guid(buf);
+    let off = layout.chunks[layout.debug_chunk].file_off as usize;
+    d.patch_guid(&mut buf[off..], guid);
+    Ok(Some(guid))
 }
 
 /// Sorts `.pdata` by function start address.
@@ -582,14 +606,7 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     if cfg.fixed {
         characteristics |= file_chars::RELOCS_STRIPPED;
     }
-    // Seconds since 1970 as u32 (overflows in 2106). `/Brepro` => 0.
-    let timestamp = if cfg.brepro {
-        0
-    } else {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as u32)
-    };
+    let timestamp = layout.timestamp;
     let coff = &mut buf[COFF_HDR_OFF..OPT_HDR_RANGE.start];
     put_u16(coff, 0, lk.machine as u16); // Machine
     put_u16(coff, 2, nsec as u16); // NumberOfSections (<= 96 by spec; checked above)
@@ -683,6 +700,10 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
         dirs[dir::IMPORT] = (rva.wrapping_add(t.idt_off), t.idt_size);
         dirs[dir::IAT] = (rva.wrapping_add(t.iat_off), t.iat_size);
     }
+    if let (Some(ci), Some(d)) = (layout.debug_chunk.get(), &layout.debug_dir) {
+        // Only the 28-byte IMAGE_DEBUG_DIRECTORY entry; the CodeView record follows it.
+        dirs[dir::DEBUG] = (layout.chunks[ci].rva, d.directory_size());
+    }
     // Resources: the whole `.rsrc` output section, whether built by oxld from
     // `.res` files or taken from objects made by cvtres.exe.
     if let Some(s) = layout.sections.iter().find(|s| s.name == ".rsrc") {
@@ -717,20 +738,25 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     // never runs out of slots before running out of sections.
     let headers = buf[SECTION_HEADERS_OFF..].chunks_exact_mut(40);
     for (h, s) in headers.zip(&layout.sections) {
-        let name = s.name.as_bytes();
-        // Image section names are at most 8 bytes (longer names are truncated, like link.exe).
-        h[..name.len().min(8)].copy_from_slice(&name[..name.len().min(8)]);
-        put_u32(h, 8, s.virtual_size); // VirtualSize
-        put_u32(h, 12, s.rva); // VirtualAddress
-        put_u32(h, 16, s.raw_size); // SizeOfRawData
-        put_u32(h, 20, s.file_off); // PointerToRawData
-        put_u32(h, 24, 0); // PointerToRelocations (none in images)
-        put_u32(h, 28, 0); // PointerToLinenumbers (deprecated)
-        put_u16(h, 32, 0); // NumberOfRelocations
-        put_u16(h, 34, 0); // NumberOfLinenumbers
-        put_u32(h, 36, s.characteristics);
+        h.copy_from_slice(&section_header(s));
     }
     Ok(())
+}
+
+/// The 40-byte image section header of `s` (also copied into the PDB).
+pub(crate) fn section_header(s: &crate::layout::OutputSection) -> [u8; 40] {
+    let mut h = [0u8; 40];
+    let name = s.name.as_bytes();
+    // Image section names are at most 8 bytes (longer names are truncated, like link.exe).
+    h[..name.len().min(8)].copy_from_slice(&name[..name.len().min(8)]);
+    put_u32(&mut h, 8, s.virtual_size); // VirtualSize
+    put_u32(&mut h, 12, s.rva); // VirtualAddress
+    put_u32(&mut h, 16, s.raw_size); // SizeOfRawData
+    put_u32(&mut h, 20, s.file_off); // PointerToRawData
+    // PointerToRelocations, PointerToLinenumbers, NumberOfRelocations,
+    // NumberOfLinenumbers: all 0 in images.
+    put_u32(&mut h, 36, s.characteristics);
+    h
 }
 
 #[cfg(test)]

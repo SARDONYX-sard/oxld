@@ -321,10 +321,27 @@ pub struct Config {
     /// `/DEBUG[:FULL|:FASTLINK|:NONE]`
     ///
     /// - Meaning: produce debug info (a `.pdb` file).
-    /// - Action: oxld does not write PDBs yet; the option only changes the
-    ///   `/OPT` default (see [`Config::opt_ref`]), like link.exe.
+    /// - Action: writes a PDB next to the image (see [`Config::pdb`]) and a
+    ///   debug directory in the image pointing at it; also changes the `/OPT`
+    ///   default (see [`Config::opt_ref`]), like link.exe.
     /// - Range: flag. Default off. `/DEBUG:NONE` turns it off again.
     pub debug: bool,
+
+    /// `/PDB:filename`
+    ///
+    /// - Meaning: where to write the PDB.
+    /// - Range: a path. Default: the output path with extension `.pdb`,
+    ///   e.g. `app.exe` -> `app.pdb`. Only used with `/DEBUG`.
+    pub pdb: Option<PathBuf>,
+
+    /// `/PDBALTPATH:path`
+    ///
+    /// - Meaning: the PDB path recorded *in the image* (debuggers search for
+    ///   it there), instead of the real absolute path. Hides build machine paths.
+    /// - Range: a string; `%_PDB%` expands to the PDB file name (no directory)
+    ///   and `%_EXT%` to the output's extension. e.g. `/PDBALTPATH:%_PDB%`
+    ///   records just `app.pdb`.
+    pub pdb_alt_path: Option<String>,
 
     /// `/OPT:REF` / `/OPT:NOREF` (explicit choice; `None` = not given)
     ///
@@ -379,6 +396,8 @@ impl Default for Config {
             time: false,
             brepro: false,
             debug: false,
+            pdb: None,
+            pdb_alt_path: None,
             opt_ref: None,
         }
     }
@@ -592,6 +611,8 @@ impl Config {
                 "export" => c.exports.push(crate::exports::ExportSpec::parse(req()?)?),
                 "def" => c.def_file = Some(PathBuf::from(req()?)),
                 "implib" => c.implib = Some(PathBuf::from(req()?)),
+                "pdb" => c.pdb = Some(PathBuf::from(req()?)),
+                "pdbaltpath" => c.pdb_alt_path = Some(req()?.to_string()),
                 "noimplib" => c.no_implib = true,
                 "manifest" => match value {
                     None => {
@@ -638,8 +659,6 @@ impl Config {
                 | "errorreport"
                 | "allowisolation"
                 | "tlbid"
-                | "pdb"
-                | "pdbaltpath"
                 | "ltcg"
                 | "debugtype"
                 | "natvis"
