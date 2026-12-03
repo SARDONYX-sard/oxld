@@ -346,8 +346,37 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
         }
     })?;
 
+    sort_exception_table(layout, buf);
+
     // --- Headers ----------------------------------------------------------------
     write_headers(lk, layout, buf, entry)
+}
+
+/// Sorts `.pdata` by function start address.
+///
+/// `.pdata` is an array of `RUNTIME_FUNCTION { u32 BeginAddress; u32 EndAddress;
+/// u32 UnwindInfoAddress; }` (RVAs), one per non-leaf function. When an
+/// exception is thrown, Windows finds the entry for the current instruction
+/// with a *binary search*, so the array must be sorted. Each object's `.pdata`
+/// is sorted on its own, but concatenating objects breaks the global order.
+///
+/// e.g. without sorting, `throw` in C++ fails to find its handler and the
+/// process dies with exception code 0xE06D7363.
+///
+/// Same approach as lld's `sortExceptionTable` (lld/COFF/Writer.cpp).
+/// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+fn sort_exception_table(layout: &Layout, buf: &mut [u8]) {
+    const ENTRY: usize = 12;
+    let Some(s) = layout.sections.iter().find(|s| s.name == ".pdata") else { return };
+    // Entries are 12 bytes; ignore a trailing partial entry (should not happen).
+    let len = (s.virtual_size as usize / ENTRY) * ENTRY;
+    let data = &mut buf[s.file_off as usize..][..len];
+    let mut entries: Vec<[u8; ENTRY]> =
+        data.chunks_exact(ENTRY).map(|c| c.try_into().unwrap()).collect();
+    entries.par_sort_unstable_by_key(|e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
+    for (dst, e) in data.chunks_exact_mut(ENTRY).zip(&entries) {
+        dst.copy_from_slice(e);
+    }
 }
 
 /// Looks up a symbol's RVA by name (for data directories).
