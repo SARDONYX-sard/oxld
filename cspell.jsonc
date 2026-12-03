@@ -1,0 +1,14 @@
+{
+  "words": [
+    "bitflags",
+    "bsymbolic",
+    "demangle",
+    "errno",
+    "oxld",
+    "repr",
+    "riscv",
+    "SUBLANG",
+    "xtask",
+    "zerocopy"
+  ]
+}
