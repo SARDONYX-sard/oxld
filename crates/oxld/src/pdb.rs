@@ -309,13 +309,14 @@ impl DebugDirectory {
 /// Expands `/PDBALTPATH`: `%_PDB%` = PDB file name, `%_EXT%` = output extension.
 /// e.g. `%_PDB%` with `/PDB:C:\x\app.pdb` => `app.pdb`.
 fn expand_alt_path(alt: &str, pdb: &Path, out: &Path) -> String {
-    let file = |p: &Path| p.file_name().map(|s| s.to_string_lossy().into_owned());
-    let ext = out
-        .extension()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    alt.replace("%_PDB%", &file(pdb).unwrap_or_default())
-        .replace("%_EXT%", &ext)
+    // Split on both separators so Windows paths work on any host (cross links).
+    let file = |p: &Path| {
+        let s = p.to_string_lossy();
+        s.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
+    };
+    let out_file = file(out);
+    let ext = out_file.rsplit_once('.').map_or("", |(_, e)| e);
+    alt.replace("%_PDB%", &file(pdb)).replace("%_EXT%", ext)
 }
 
 // ---------------------------------------------------------------------------
