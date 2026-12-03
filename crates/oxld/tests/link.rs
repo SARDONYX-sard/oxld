@@ -11,6 +11,7 @@
 #![cfg(windows)]
 
 use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
@@ -204,6 +205,67 @@ fn comdat_any_is_deduplicated() {
     );
 }
 
+/// `/OPT:REF` (the default without `/DEBUG`) drops COMDAT sections nothing
+/// reaches, together with their ASSOCIATIVE children, and imports only they used.
+/// `/OPT:NOREF` keeps everything.
+#[test]
+fn opt_ref_discards_unreferenced_comdats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    // start: jmp used   (non-COMDAT: always a GC root)
+    let s = b.add_section(".text", TEXT, &[0xe9, 0, 0, 0, 0]);
+    b.add_symbol("start", 0, s as i32, sym_class::EXTERNAL);
+    // used: mov eax, 3; ret   (COMDAT reached from `start`)
+    let u = b.add_section(
+        ".text$mn",
+        TEXT | IMAGE_SCN_LNK_COMDAT,
+        &[0xb8, 3, 0, 0, 0, 0xc3],
+    );
+    b.add_section_symbol(u, comdat_select::ANY, 0);
+    let used = b.add_symbol("used", 0, u as i32, sym_class::EXTERNAL);
+    b.add_reloc(s, 1, used, amd64::REL32);
+    // unused: call ExitProcess   (COMDAT nobody references)
+    let d = b.add_section(
+        ".text$mn",
+        TEXT | IMAGE_SCN_LNK_COMDAT,
+        &[0xe8, 0, 0, 0, 0, 0xcc],
+    );
+    b.add_section_symbol(d, comdat_select::ANY, 0);
+    b.add_symbol("unused", 0, d as i32, sym_class::EXTERNAL);
+    let exit = b.add_symbol("ExitProcess", 0, 0, sym_class::EXTERNAL);
+    b.add_reloc(d, 1, exit, amd64::REL32);
+    // Data that belongs to `unused` (like its unwind info).
+    let x = b.add_section(".rdata", DATA | IMAGE_SCN_LNK_COMDAT, b"DEADMARK");
+    b.add_section_symbol(x, comdat_select::ASSOCIATIVE, d);
+    write(dir.path(), "gc.obj", &b.build());
+    write(dir.path(), "kernel32.lib", &kernel32_lib());
+
+    for (opt, kept) in [
+        (None, false),
+        (Some("/OPT:NOREF"), true),
+        (Some("/OPT:REF"), false),
+    ] {
+        let mut args = vec![
+            "/ENTRY:start",
+            "/SUBSYSTEM:CONSOLE",
+            "gc.obj",
+            "kernel32.lib",
+        ];
+        args.extend(opt);
+        link_ok(dir.path(), &args);
+        let exe = dir.path().join("gc.exe");
+        assert_eq!(run(&exe).status.code(), Some(3), "{opt:?}");
+        let bytes = std::fs::read(&exe).unwrap();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert_eq!(has(b"DEADMARK"), kept, "associative child, {opt:?}");
+        assert_eq!(
+            has(b"KERNEL32.dll"),
+            kept,
+            "import used only by dead code, {opt:?}"
+        );
+    }
+}
+
 #[test]
 fn undefined_symbol_is_lnk2019() {
     let dir = tempfile::tempdir().unwrap();
@@ -300,8 +362,9 @@ fn msvc_env() -> Option<&'static HashMap<String, String>> {
         let path = format!("{installer};{}", std::env::var("PATH").unwrap_or_default());
         let out = Command::new("cmd")
             .env("PATH", path)
-            .arg("/c")
-            .arg(format!("\"{}\" >nul && set", vcvars.display()))
+            // `raw_arg`: `cmd` does not understand the `\"` escaping that `arg`
+            // would apply to the quotes around a path with spaces.
+            .raw_arg(format!("/c \"\"{}\" >nul && set\"", vcvars.display()))
             .output()
             .ok()?;
         let env: HashMap<String, String> = String::from_utf8_lossy(&out.stdout)
