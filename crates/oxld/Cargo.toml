@@ -19,3 +19,6 @@ oxld_coff = { workspace = true }
 memmap2 = { workspace = true }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

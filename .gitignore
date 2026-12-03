@@ -4,3 +4,6 @@ Cargo.lock
 
 **/*.h
 **/*.cpp
+
+# Test fixtures are source files that must be tracked.
+!crates/oxld/tests/fixtures/**

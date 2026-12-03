@@ -32,6 +32,7 @@
 //! <https://learn.microsoft.com/windows/win32/debug/pe-format>
 
 pub mod archive;
+pub mod builder;
 pub mod bytes;
 pub mod consts;
 pub mod import;

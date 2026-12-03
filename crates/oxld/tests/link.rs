@@ -1,0 +1,438 @@
+//! End-to-end tests: link, then *run* the produced executable.
+//!
+//! Two kinds of tests:
+//! - **Toolchain-free**: object files and import libraries are synthesized in
+//!   the test with `oxld_coff::builder` (hand-written x64 machine code), so
+//!   they run anywhere Windows runs.
+//! - **MSVC**: C/C++ fixtures are compiled with `cl.exe`, linked by both oxld
+//!   and the real `link.exe`, and the two programs' outputs must match. These
+//!   are skipped (with a message) when Visual Studio is not installed.
+
+#![cfg(windows)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+
+use oxld_coff::builder::{ObjectBuilder, archive, import_object};
+use oxld_coff::consts::*;
+
+const TEXT: u32 = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | 0x0050_0000;
+const DATA: u32 =
+    IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | 0x0040_0000;
+
+fn oxld() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_oxld"))
+}
+
+fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// Runs oxld in `dir` and asserts success.
+fn link_ok(dir: &Path, args: &[&str]) {
+    let out = oxld().current_dir(dir).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "oxld failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run(exe: &Path) -> Output {
+    Command::new(exe).output().unwrap()
+}
+
+/// A fake `kernel32.lib` with just `ExitProcess`.
+fn kernel32_lib() -> Vec<u8> {
+    let exit = import_object(Machine::Amd64, "ExitProcess", "KERNEL32.dll", 0, 1 << 2);
+    archive(&[("KERNEL32.dll", &exit, &["ExitProcess", "__imp_ExitProcess"])])
+}
+
+// ---------------------------------------------------------------------------
+// Toolchain-free tests
+// ---------------------------------------------------------------------------
+
+/// The smallest possible program: the entry point returns 42.
+/// (Returning from the entry point ends the process with that exit code.)
+#[test]
+fn minimal_exe_returns_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xb8, 42, 0, 0, 0, 0xc3]); // mov eax, 42; ret
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    write(dir.path(), "min.obj", &b.build());
+
+    link_ok(
+        dir.path(),
+        &["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "min.obj"],
+    );
+    assert_eq!(
+        run(&dir.path().join("min.exe")).status.code(),
+        Some(42),
+        "default /OUT = first input + .exe"
+    );
+}
+
+/// Calls `ExitProcess(7)` both through the import thunk (`call ExitProcess`)
+/// and directly through the IAT (`call [__imp_ExitProcess]`).
+#[test]
+fn import_library_thunk_and_iat() {
+    for via_iat in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = ObjectBuilder::new(Machine::Amd64);
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 40   (shadow space + 16-byte alignment)
+            0xb9, 7, 0, 0, 0, // mov ecx, 7
+        ];
+        let reloc_at = if via_iat {
+            code.extend([0xff, 0x15, 0, 0, 0, 0]); // call [rip + __imp_ExitProcess]
+            code.len() - 4
+        } else {
+            code.extend([0xe8, 0, 0, 0, 0]); // call ExitProcess (thunk)
+            code.len() - 4
+        };
+        code.push(0xcc);
+        let t = b.add_section(".text$mn", TEXT, &code);
+        b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+        let target = if via_iat {
+            "__imp_ExitProcess"
+        } else {
+            "ExitProcess"
+        };
+        let sym = b.add_symbol(target, 0, 0, sym_class::EXTERNAL);
+        b.add_reloc(t, reloc_at as u32, sym, amd64::REL32);
+        write(dir.path(), "imp.obj", &b.build());
+        write(dir.path(), "kernel32.lib", &kernel32_lib());
+
+        link_ok(
+            dir.path(),
+            &[
+                "/ENTRY:start",
+                "/SUBSYSTEM:CONSOLE",
+                "/OUT:imp.exe",
+                "imp.obj",
+                "kernel32.lib",
+            ],
+        );
+        assert_eq!(
+            run(&dir.path().join("imp.exe")).status.code(),
+            Some(7),
+            "via_iat = {via_iat}"
+        );
+    }
+}
+
+/// A pointer in `.data` (ADDR64 relocation) must be fixed up by the loader
+/// through `.reloc` when ASLR moves the image.
+#[test]
+fn data_pointer_with_base_relocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    // value: dd 1234 ; ptr: dq value
+    let d = b.add_section(
+        ".data",
+        DATA,
+        &[0xd2, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+    let code = [
+        0x48, 0x8b, 0x05, 0, 0, 0, 0, // mov rax, [rip + ptr]
+        0x8b, 0x00, // mov eax, [rax]
+        0xc3, // ret
+    ];
+    let t = b.add_section(".text", TEXT, &code);
+    let sec_sym = b.add_section_symbol(d, 0, 0);
+    let ptr = b.add_symbol("ptr", 8, d as i32, sym_class::STATIC);
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    b.add_reloc(t, 3, ptr, amd64::REL32);
+    b.add_reloc(d, 8, sec_sym, amd64::ADDR64); // ptr = &.data + 0
+    write(dir.path(), "data.obj", &b.build());
+
+    for extra in ["/DYNAMICBASE", "/FIXED"] {
+        link_ok(
+            dir.path(),
+            &[
+                "/ENTRY:start",
+                "/SUBSYSTEM:CONSOLE",
+                "/OUT:data.exe",
+                extra,
+                "data.obj",
+            ],
+        );
+        assert_eq!(
+            run(&dir.path().join("data.exe")).status.code(),
+            Some(1234),
+            "{extra}"
+        );
+    }
+}
+
+/// Two objects define the same COMDAT (like an inline function); one copy wins.
+#[test]
+fn comdat_any_is_deduplicated() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, ret) in [(1, 5u8), (2, 6u8)] {
+        let mut b = ObjectBuilder::new(Machine::Amd64);
+        let t = b.add_section(
+            ".text$mn",
+            TEXT | IMAGE_SCN_LNK_COMDAT,
+            &[0xb8, ret, 0, 0, 0, 0xc3],
+        );
+        b.add_section_symbol(t, comdat_select::ANY, 0);
+        b.add_symbol("inline_fn", 0, t as i32, sym_class::EXTERNAL);
+        if i == 1 {
+            // start: jmp inline_fn
+            let s = b.add_section(".text", TEXT, &[0xe9, 0, 0, 0, 0]);
+            b.add_symbol("start", 0, s as i32, sym_class::EXTERNAL);
+            let f = b.add_symbol("inline_fn", 0, 0, sym_class::EXTERNAL);
+            b.add_reloc(s, 1, f, amd64::REL32);
+        }
+        write(dir.path(), &format!("c{i}.obj"), &b.build());
+    }
+    link_ok(
+        dir.path(),
+        &["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "c1.obj", "c2.obj"],
+    );
+    assert_eq!(
+        run(&dir.path().join("c1.exe")).status.code(),
+        Some(5),
+        "first definition wins"
+    );
+}
+
+#[test]
+fn undefined_symbol_is_lnk2019() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xe8, 0, 0, 0, 0, 0xc3]);
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    let m = b.add_symbol("missing", 0, 0, sym_class::EXTERNAL);
+    b.add_reloc(t, 1, m, amd64::REL32);
+    write(dir.path(), "u.obj", &b.build());
+
+    let out = oxld()
+        .current_dir(dir.path())
+        .args(["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "u.obj"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("LNK2019") && err.contains("missing"), "{err}");
+    assert!(err.contains("LNK1120"), "{err}");
+    assert!(!dir.path().join("u.exe").exists(), "no output on error");
+}
+
+#[test]
+fn duplicate_symbol_is_lnk2005() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..2 {
+        let mut b = ObjectBuilder::new(Machine::Amd64);
+        let t = b.add_section(".text", TEXT, &[0xc3]);
+        b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+        write(dir.path(), &format!("d{i}.obj"), &b.build());
+    }
+    let out = oxld()
+        .current_dir(dir.path())
+        .args(["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "d0.obj", "d1.obj"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("LNK2005") && err.contains("LNK1169"), "{err}");
+}
+
+#[test]
+fn unknown_option_warns_lnk4044_and_response_file_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xb8, 3, 0, 0, 0, 0xc3]);
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    write(dir.path(), "r.obj", &b.build());
+    write(
+        dir.path(),
+        "args.rsp",
+        b"/ENTRY:start\r\n/SUBSYSTEM:CONSOLE \"/OUT:with space.exe\" r.obj",
+    );
+
+    let out = oxld()
+        .current_dir(dir.path())
+        .args(["/bogus", "@args.rsp"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LNK4044"));
+    assert_eq!(
+        run(&dir.path().join("with space.exe")).status.code(),
+        Some(3)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// MSVC comparison tests
+// ---------------------------------------------------------------------------
+
+/// Environment variables set by `vcvars64.bat`, or `None` if MSVC is not installed.
+fn msvc_env() -> Option<&'static HashMap<String, String>> {
+    static ENV: OnceLock<Option<HashMap<String, String>>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let installer = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer";
+        let vswhere = Path::new(installer).join("vswhere.exe");
+        let out = Command::new(vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            ])
+            .args(["-property", "installationPath"])
+            .output()
+            .ok()?;
+        let vs = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        if vs.is_empty() {
+            return None;
+        }
+        let vcvars = Path::new(&vs).join(r"VC\Auxiliary\Build\vcvars64.bat");
+        let path = format!("{installer};{}", std::env::var("PATH").unwrap_or_default());
+        let out = Command::new("cmd")
+            .env("PATH", path)
+            .arg("/c")
+            .arg(format!("\"{}\" >nul && set", vcvars.display()))
+            .output()
+            .ok()?;
+        let env: HashMap<String, String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        env.contains_key("VCToolsInstallDir").then_some(env)
+    })
+    .as_ref()
+}
+
+fn msvc(env: &HashMap<String, String>, dir: &Path, tool: &str, args: &[&str]) -> Output {
+    let out = Command::new(tool)
+        .env_clear()
+        .envs(env)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{tool} {args:?} failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// Compiles `sources` (from tests/fixtures) with `cflags`, links with link.exe
+/// and oxld (using `ldflags`), runs both, and compares exit code + stdout.
+fn compare_with_link_exe(sources: &[&str], cflags: &[&str], ldflags: &[&str]) {
+    let Some(env) = msvc_env() else {
+        eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut objs = Vec::new();
+    for src in sources {
+        std::fs::copy(fixtures.join(src), dir.path().join(src)).unwrap();
+        objs.push(
+            Path::new(src)
+                .with_extension("obj")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let mut cl_args = vec!["/nologo", "/c"];
+    cl_args.extend(cflags);
+    cl_args.extend(sources);
+    msvc(env, dir.path(), "cl.exe", &cl_args);
+
+    let objs: Vec<&str> = objs.iter().map(String::as_str).collect();
+    let mut link_args = vec!["/nologo", "/OUT:ref.exe"];
+    link_args.extend(ldflags);
+    link_args.extend(&objs);
+    msvc(env, dir.path(), "link.exe", &link_args);
+
+    let mut ox_args = vec!["/nologo".to_string(), "/OUT:ox.exe".to_string()];
+    ox_args.extend(ldflags.iter().map(|s| s.to_string()));
+    ox_args.extend(objs.iter().map(|s| s.to_string()));
+    let out = oxld()
+        .env_clear()
+        .envs(env)
+        .current_dir(dir.path())
+        .args(&ox_args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "oxld failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let expected = run(&dir.path().join("ref.exe"));
+    let actual = run(&dir.path().join("ox.exe"));
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "exit code differs"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&actual.stdout),
+        String::from_utf8_lossy(&expected.stdout),
+        "stdout differs"
+    );
+}
+
+#[test]
+fn msvc_c_without_crt() {
+    compare_with_link_exe(
+        &["c_nocrt.c"],
+        &["/GS-", "/O1"],
+        &["/NODEFAULTLIB", "/SUBSYSTEM:CONSOLE", "kernel32.lib"],
+    );
+}
+
+#[test]
+fn msvc_c_static_crt() {
+    compare_with_link_exe(&["c_crt.c"], &["/O2", "/MT"], &[]);
+}
+
+#[test]
+fn msvc_c_dynamic_crt() {
+    compare_with_link_exe(&["c_crt.c"], &["/O2", "/MD"], &[]);
+}
+
+#[test]
+fn msvc_cpp_static_crt() {
+    compare_with_link_exe(
+        &["cpp_main.cpp", "cpp_join.cpp"],
+        &["/O2", "/EHsc", "/MT"],
+        &[],
+    );
+}
+
+#[test]
+fn msvc_cpp_dynamic_crt() {
+    compare_with_link_exe(
+        &["cpp_main.cpp", "cpp_join.cpp"],
+        &["/O2", "/EHsc", "/MD"],
+        &[],
+    );
+}
+
+#[test]
+fn msvc_cpp_debug_crt() {
+    compare_with_link_exe(
+        &["cpp_main.cpp", "cpp_join.cpp"],
+        &["/Od", "/EHsc", "/MDd"],
+        &[],
+    );
+}

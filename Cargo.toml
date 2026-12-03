@@ -19,3 +19,4 @@ oxld_coff = { path = "crates/oxld_coff" }
 memmap2 = "0.9"
 rayon = "1.10"
 rustc-hash = "2"
+tempfile = "3"

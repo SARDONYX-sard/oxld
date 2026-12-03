@@ -32,6 +32,12 @@ use crate::layout::{Addr, ChunkSource, FILE_ALIGN, Layout, SECTION_ALIGN, header
 use crate::resolve::{Linker, ObjSym};
 use crate::{bail, err};
 
+/// Fixed offsets in our header layout (see the module docs).
+const PE_SIG_OFF: usize = 0x80;
+const COFF_HDR_OFF: usize = 0x84;
+const OPT_HDR_RANGE: core::ops::Range<usize> = 0x98..0x188; // 240 bytes (PE32+)
+const SECTION_HEADERS_OFF: usize = 0x188;
+
 // ---------------------------------------------------------------------------
 // Relocation application
 // ---------------------------------------------------------------------------
@@ -70,11 +76,8 @@ impl RelocCtx<'_> {
         let hdr = &f.obj.sections[index as usize];
         let corrupt = |e: oxld_coff::ParseError| err!(f.name, 1107, "invalid or corrupt file: {e}");
         for r in f.obj.relocations(hdr).map_err(corrupt)? {
-            let width = match r.kind {
-                amd64::ABSOLUTE => continue,
-                amd64::ADDR64 => 8,
-                amd64::SECTION => 2,
-                _ => 4,
+            let Some(width) = reloc_width(r.kind) else {
+                continue;
             };
             // checked: `r.offset` is file-derived and must lie inside the section.
             let off = r.offset as usize;
@@ -104,82 +107,160 @@ impl RelocCtx<'_> {
             // wrapping: `off` < section size < image size, so this is exact.
             let p = self.va(Addr::Rva(chunk_rva.wrapping_add(r.offset)));
 
-            match r.kind {
-                // S + A (64-bit). Two's-complement add, so `wrapping_add`.
-                amd64::ADDR64 => {
-                    let a = u64::from_le_bytes(place[..8].try_into().unwrap());
-                    place.copy_from_slice(&s.wrapping_add(a).to_le_bytes());
-                }
-                // S + A (32-bit). Valid only if the VA fits in 32 bits (/LARGEADDRESSAWARE:NO
-                // with a low /BASE); otherwise link.exe reports LNK2017.
-                amd64::ADDR32 => {
-                    let a = u32::from_le_bytes(place[..4].try_into().unwrap()) as u64;
-                    let v = s.wrapping_add(a);
-                    let Ok(v) = u32::try_from(v) else {
-                        bail!(
-                            f.name,
-                            2017,
-                            "'ADDR32' relocation to {v:#x} invalid without /LARGEADDRESSAWARE:NO"
-                        );
-                    };
-                    place.copy_from_slice(&v.to_le_bytes());
-                }
-                // S + A - ImageBase (32-bit RVA). wrapping: RVA arithmetic is modulo 2^32
-                // by definition; for absolute targets the result is meaningless but
-                // matches link.exe's behavior.
-                amd64::ADDR32NB => {
-                    let a = u32::from_le_bytes(place[..4].try_into().unwrap());
-                    let rva = s.wrapping_sub(self.layout.image_base) as u32;
-                    place.copy_from_slice(&rva.wrapping_add(a).to_le_bytes());
-                }
-                // S + A - (P + 4 + n), must fit in a signed 32-bit displacement.
-                amd64::REL32..=amd64::REL32_5 => {
-                    let n = (r.kind - amd64::REL32) as i64; // 0..=5, constant range
-                    let a = i32::from_le_bytes(place[..4].try_into().unwrap()) as i64;
-                    // i128 so that no intermediate can overflow; then range-check.
-                    let v = s as i128 - p as i128 - 4 - n as i128 + a as i128;
-                    let Ok(v) = i32::try_from(v) else {
-                        bail!(
-                            f.name,
-                            1248,
-                            "relocation REL32 out of range ({v:#x}) in section {}",
-                            hdr.name
-                        );
-                    };
-                    place.copy_from_slice(&v.to_le_bytes());
-                }
-                // 1-based output section index of the target (debug info).
-                amd64::SECTION => {
-                    let idx = match target {
-                        Addr::Rva(rva) => self.section_of(rva).map_or(0, |(i, _)| i),
-                        // lld/link.exe use "number of sections + 1" for absolute symbols.
-                        _ => (self.layout.sections.len() as u16).wrapping_add(1),
-                    };
-                    place.copy_from_slice(&idx.to_le_bytes());
-                }
-                // Offset from the start of the target's output section.
-                // e.g. thread-local variables are addressed as `TLS block + SECREL(var)`.
-                amd64::SECREL => {
-                    let a = u32::from_le_bytes(place[..4].try_into().unwrap());
-                    let v = match target {
-                        Addr::Rva(rva) => match self.section_of(rva) {
-                            Some((_, sec_rva)) => rva.wrapping_sub(sec_rva),
-                            None => 0,
-                        },
-                        Addr::Abs(v) => v as u32,
-                        Addr::Undefined => 0,
-                    };
-                    place.copy_from_slice(&v.wrapping_add(a).to_le_bytes());
-                }
-                k => bail!(
-                    f.name,
-                    1107,
-                    "unsupported x64 relocation type {k:#x} in section {}",
-                    hdr.name
-                ),
+            let target_section = match target {
+                Addr::Rva(rva) => self.section_of(rva),
+                _ => None,
+            };
+            let input = RelocInput {
+                kind: r.kind,
+                s,
+                p,
+                image_base: self.layout.image_base,
+                target,
+                target_section,
+                num_sections: self.layout.sections.len(),
+            };
+            if let Err(e) = apply_amd64(&input, place) {
+                bail!(f.name, e.code(), "{e} in section {}", hdr.name);
             }
         }
         Ok(())
+    }
+}
+
+/// Everything needed to compute one relocation, independent of the linker state
+/// (so it can be unit-tested with plain numbers).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RelocInput {
+    /// Relocation type, see [`amd64`].
+    pub kind: u16,
+    /// `S`: VA of the target symbol.
+    pub s: u64,
+    /// `P`: VA of the place being patched.
+    pub p: u64,
+    /// `B`: the image base.
+    pub image_base: u64,
+    /// The target as resolved (to tell absolute from relocatable targets).
+    pub target: Addr,
+    /// `(1-based output section index, section RVA)` containing the target, if any.
+    pub target_section: Option<(u16, u32)>,
+    /// Number of output sections (for `SECTION` relocations to absolute symbols).
+    pub num_sections: usize,
+}
+
+/// Why a relocation could not be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelocError {
+    /// The relocation type is not implemented (or invalid for x64).
+    Unsupported(u16),
+    /// `REL32*` displacement does not fit in `i32` (target more than 2 GiB away).
+    Rel32OutOfRange(i128),
+    /// `ADDR32` value does not fit in `u32` (needs `/LARGEADDRESSAWARE:NO` + low base).
+    Addr32OutOfRange(u64),
+}
+
+impl RelocError {
+    /// link.exe error number for this failure.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Unsupported(_) => 1107,
+            Self::Rel32OutOfRange(_) => 1248,
+            Self::Addr32OutOfRange(_) => 2017,
+        }
+    }
+}
+
+impl core::fmt::Display for RelocError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unsupported(k) => write!(f, "unsupported x64 relocation type {k:#x}"),
+            Self::Rel32OutOfRange(v) => write!(f, "relocation REL32 out of range ({v:#x})"),
+            Self::Addr32OutOfRange(v) => {
+                write!(
+                    f,
+                    "'ADDR32' relocation to {v:#x} invalid without /LARGEADDRESSAWARE:NO"
+                )
+            }
+        }
+    }
+}
+
+/// Applies one AMD64 relocation to `place`.
+///
+/// `place` must be exactly the relocation's width: 8 bytes for `ADDR64`, 2 for
+/// `SECTION`, 4 otherwise. Its current contents are the addend `A` (COFF uses
+/// implicit addends stored in the section data).
+///
+/// e.g. `call foo` at P = 0x140001000 (`E8` + 4 bytes, so the field is at
+/// 0x140001001) to foo at S = 0x140001100 with A = 0:
+/// `REL32 = S + A - (P_field + 4) = 0x140001100 - 0x140001005 = 0xFB`.
+pub(crate) fn apply_amd64(r: &RelocInput, place: &mut [u8]) -> Result<(), RelocError> {
+    let rd32 = |p: &[u8]| u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+    match r.kind {
+        amd64::ABSOLUTE => {}
+        // S + A (64-bit). Two's-complement add, so `wrapping_add`.
+        amd64::ADDR64 => {
+            let a = u64::from_le_bytes(place[..8].try_into().unwrap());
+            place.copy_from_slice(&r.s.wrapping_add(a).to_le_bytes());
+        }
+        // S + A (32-bit). Valid only if the VA fits in 32 bits.
+        amd64::ADDR32 => {
+            let v = r.s.wrapping_add(rd32(place) as u64);
+            let v = u32::try_from(v).map_err(|_| RelocError::Addr32OutOfRange(v))?;
+            place.copy_from_slice(&v.to_le_bytes());
+        }
+        // S + A - B (32-bit RVA). wrapping: RVA arithmetic is modulo 2^32 by
+        // definition; for absolute targets the result is meaningless but matches link.exe.
+        amd64::ADDR32NB => {
+            let rva = r.s.wrapping_sub(r.image_base) as u32;
+            place.copy_from_slice(&rva.wrapping_add(rd32(place)).to_le_bytes());
+        }
+        // S + A - (P + 4 + n), must fit in a signed 32-bit displacement.
+        amd64::REL32..=amd64::REL32_5 => {
+            // 0..=5: the match arm bounds `kind`, so `wrapping_sub` never wraps.
+            let n = r.kind.wrapping_sub(amd64::REL32) as i128;
+            let a = rd32(place) as i32 as i128;
+            // i128: no intermediate can overflow (u64 - u64 fits); then range-check.
+            let v = r.s as i128 - r.p as i128 - 4 - n + a;
+            let v = i32::try_from(v).map_err(|_| RelocError::Rel32OutOfRange(v))?;
+            place.copy_from_slice(&v.to_le_bytes());
+        }
+        // 1-based output section index of the target (debug info).
+        amd64::SECTION => {
+            let idx = match (r.target, r.target_section) {
+                (Addr::Rva(_), Some((i, _))) => i,
+                (Addr::Rva(_), None) => 0,
+                // link.exe/lld use "number of sections + 1" for absolute symbols.
+                // saturating: > 65534 sections cannot occur (spec limit 96).
+                _ => u16::try_from(r.num_sections)
+                    .unwrap_or(u16::MAX)
+                    .saturating_add(1),
+            };
+            place.copy_from_slice(&idx.to_le_bytes());
+        }
+        // Offset of the target from the start of its output section.
+        // e.g. thread-local variables are addressed as `TLS block + SECREL(var)`.
+        amd64::SECREL => {
+            let v = match (r.target, r.target_section) {
+                // `rva >= sec_rva` because the section contains the target: no wrap.
+                (Addr::Rva(rva), Some((_, sec_rva))) => rva.wrapping_sub(sec_rva),
+                (Addr::Abs(v), _) => v as u32, // truncation intended (32-bit field)
+                _ => 0,
+            };
+            place.copy_from_slice(&v.wrapping_add(rd32(place)).to_le_bytes());
+        }
+        k => return Err(RelocError::Unsupported(k)),
+    }
+    Ok(())
+}
+
+/// Width in bytes of the field a relocation patches (`None` = nothing to patch).
+pub(crate) fn reloc_width(kind: u16) -> Option<usize> {
+    match kind {
+        amd64::ABSOLUTE => None,
+        amd64::ADDR64 => Some(8),
+        amd64::SECTION => Some(2),
+        _ => Some(4),
     }
 }
 
@@ -248,27 +329,34 @@ pub fn build_base_relocs(lk: &Linker, layout: &Layout) -> Result<Vec<u8>> {
     let mut sites: Vec<(u32, u16)> = per_chunk.into_iter().flatten().collect();
     sites.par_sort_unstable();
 
+    Ok(encode_base_relocs(&sites))
+}
+
+/// Encodes sorted `(rva, type)` sites into `.reloc` blocks (one block per 4 KiB page).
+///
+/// e.g. `[(0x3010, DIR64), (0x3020, DIR64)]` =>
+/// `00 30 00 00 | 0C 00 00 00 | 10 A0 | 20 A0` (page 0x3000, size 12, two entries).
+pub(crate) fn encode_base_relocs(sites: &[(u32, u16)]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < sites.len() {
-        let page = sites[i].0 & !0xfff;
+    for page_sites in sites.chunk_by(|a, b| a.0 & !0xfff == b.0 & !0xfff) {
+        let page = page_sites[0].0 & !0xfff;
         let start = out.len();
         out.extend_from_slice(&page.to_le_bytes());
-        out.extend_from_slice(&[0; 4]); // size, patched below
-        while i < sites.len() && sites[i].0 & !0xfff == page {
-            let (rva, ty) = sites[i];
+        out.extend_from_slice(&[0; 4]); // BlockSize, patched below
+        for &(rva, ty) in page_sites {
+            // `ty` < 16 and `rva & 0xfff` < 4096, so the u16 packing is exact.
             out.extend_from_slice(&((ty << 12) | (rva & 0xfff) as u16).to_le_bytes());
-            i += 1; // `i < sites.len()` so this cannot overflow
         }
         // Each block must be 4-byte aligned: pad with an ABSOLUTE (no-op) entry.
-        if (out.len() - start) % 4 != 0 {
+        // `out.len() >= start`, so `wrapping_sub` never wraps.
+        if out.len().wrapping_sub(start) % 4 != 0 {
             out.extend_from_slice(&(base_reloc::ABSOLUTE << 12).to_le_bytes());
         }
         // Block sizes are tiny (<= 8 + 2 * 4096 + 2), so `as u32` is exact.
-        let size = (out.len() - start) as u32;
-        out[start + 4..start + 8].copy_from_slice(&size.to_le_bytes());
+        let size = out.len().wrapping_sub(start) as u32;
+        out[start..][4..8].copy_from_slice(&size.to_le_bytes());
     }
-    Ok(out)
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -296,8 +384,10 @@ fn dos_header() -> [u8; 0x80] {
         0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd, 0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21,
     ];
     let msg = b"This program cannot be run in DOS mode.\r\r\n$";
-    h[64..64 + code.len()].copy_from_slice(&code);
-    h[64 + code.len()..64 + code.len() + msg.len()].copy_from_slice(msg);
+    // Constant-size arrays at constant offsets: no runtime arithmetic needed.
+    let (stub_code, rest) = h[64..].split_at_mut(code.len());
+    stub_code.copy_from_slice(&code);
+    rest[..msg.len()].copy_from_slice(msg);
     h
 }
 
@@ -364,7 +454,9 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
         let (mine, tail) = tail.split_at_mut(c.size as usize);
         jobs.push((ci, mine));
         rest = tail;
-        consumed = c.file_off as usize + c.size as usize; // in-bounds index sum, cannot overflow
+        // wrapping: the chunk was just split out of the buffer, so `file_off + size`
+        // is an in-bounds end index and cannot overflow.
+        consumed = (c.file_off as usize).wrapping_add(c.size as usize);
     }
 
     let ctx = RelocCtx { lk, layout };
@@ -414,13 +506,19 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
 /// Same approach as lld's `sortExceptionTable` (lld/COFF/Writer.cpp).
 /// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 fn sort_exception_table(layout: &Layout, buf: &mut [u8]) {
-    const ENTRY: usize = 12;
     let Some(s) = layout.sections.iter().find(|s| s.name == ".pdata") else {
         return;
     };
+    sort_pdata(&mut buf[s.file_off as usize..][..s.virtual_size as usize]);
+}
+
+/// Sorts a `.pdata` byte array (12-byte `RUNTIME_FUNCTION` entries) by `BeginAddress`.
+pub(crate) fn sort_pdata(data: &mut [u8]) {
+    const ENTRY: usize = 12;
     // Entries are 12 bytes; ignore a trailing partial entry (should not happen).
-    let len = (s.virtual_size as usize / ENTRY) * ENTRY;
-    let data = &mut buf[s.file_off as usize..][..len];
+    // Round down to whole entries; the result is <= data.len(), so it cannot overflow.
+    let len = data.len().wrapping_sub(data.len() % ENTRY);
+    let data = &mut data[..len];
     let mut entries: Vec<[u8; ENTRY]> = data
         .chunks_exact(ENTRY)
         .map(|c| c.try_into().unwrap())
@@ -444,7 +542,8 @@ fn symbol_rva(lk: &Linker, layout: &Layout, name: &str) -> Option<u32> {
 fn rva_to_file_off(layout: &Layout, rva: u32) -> Option<usize> {
     layout.sections.iter().find_map(|s| {
         let delta = rva.checked_sub(s.rva)?; // `None` if rva is before this section
-        (delta < s.raw_size).then(|| s.file_off as usize + delta as usize)
+        // checked: `delta < raw_size` keeps it in the section, but stay explicit.
+        (delta < s.raw_size).then(|| (s.file_off as usize).checked_add(delta as usize))?
     })
 }
 
@@ -455,7 +554,7 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
         bail!("LINK", 1248, "too many sections ({nsec})");
     }
     buf[..0x80].copy_from_slice(&dos_header());
-    buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+    buf[PE_SIG_OFF..COFF_HDR_OFF].copy_from_slice(b"PE\0\0");
 
     // --- COFF file header (20 bytes at 0x84) ---
     let large_address_aware = cfg.large_address_aware.unwrap_or(true);
@@ -477,7 +576,7 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as u32)
     };
-    let coff = &mut buf[0x84..0x98];
+    let coff = &mut buf[COFF_HDR_OFF..OPT_HDR_RANGE.start];
     put_u16(coff, 0, lk.machine as u16); // Machine
     put_u16(coff, 2, nsec as u16); // NumberOfSections (<= 96 by spec; checked above)
     put_u32(coff, 4, timestamp); // TimeDateStamp
@@ -527,7 +626,7 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
         dllc |= dll_chars::TERMINAL_SERVER_AWARE;
     }
 
-    let opt = &mut buf[0x98..0x98 + 240];
+    let opt = &mut buf[OPT_HDR_RANGE];
     put_u16(opt, 0, PE32PLUS_MAGIC); // Magic: 0x20B = PE32+ (64-bit)
     opt[2] = 14; // MajorLinkerVersion (mimic MSVC 14.x)
     opt[3] = 0; // MinorLinkerVersion
@@ -584,18 +683,18 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
             .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
         dirs[dir::LOAD_CONFIG] = (rva, size);
     }
-    let opt = &mut buf[0x98..0x98 + 240];
-    for (i, (rva, size)) in dirs.iter().enumerate() {
-        // `i < 16`: offsets 112..240, constant range.
-        let d = &mut opt[112 + i * 8..][..8];
-        put_u32(d, 0, *rva);
-        put_u32(d, 4, *size);
+    // Data directories: 16 x (u32 RVA, u32 size) at the end of the optional header.
+    let opt = &mut buf[OPT_HDR_RANGE];
+    for (d, (rva, size)) in opt[112..].chunks_exact_mut(8).zip(dirs) {
+        put_u32(d, 0, rva);
+        put_u32(d, 4, size);
     }
 
     // --- Section headers (40 bytes each, after the optional header) ---
-    for (i, s) in layout.sections.iter().enumerate() {
-        // `i < nsec` and the header area was sized for nsec (checked above).
-        let h = &mut buf[0x188 + i * 40..][..40];
+    // The header area was sized for `nsec` headers (checked above), so `zip`
+    // never runs out of slots before running out of sections.
+    let headers = buf[SECTION_HEADERS_OFF..].chunks_exact_mut(40);
+    for (h, s) in headers.zip(&layout.sections) {
         let name = s.name.as_bytes();
         // Image section names are at most 8 bytes (longer names are truncated, like link.exe).
         h[..name.len().min(8)].copy_from_slice(&name[..name.len().min(8)]);
@@ -610,4 +709,156 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
         put_u32(h, 36, s.characteristics);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x1_4000_0000;
+
+    fn input(kind: u16, s: u64, p: u64) -> RelocInput {
+        RelocInput {
+            kind,
+            s,
+            p,
+            image_base: BASE,
+            target: Addr::Rva(s.wrapping_sub(BASE) as u32),
+            target_section: Some((2, 0x2000)),
+            num_sections: 4,
+        }
+    }
+
+    fn apply(r: &RelocInput, init: &[u8]) -> Result<Vec<u8>, RelocError> {
+        let mut place = init.to_vec();
+        apply_amd64(r, &mut place).map(|()| place)
+    }
+
+    #[test]
+    fn addr64_adds_addend() {
+        let r = input(amd64::ADDR64, BASE + 0x2010, 0);
+        let out = apply(&r, &8u64.to_le_bytes()).unwrap();
+        assert_eq!(u64::from_le_bytes(out.try_into().unwrap()), BASE + 0x2018);
+    }
+
+    #[test]
+    fn addr32nb_is_rva() {
+        let r = input(amd64::ADDR32NB, BASE + 0x1234, 0);
+        let out = apply(&r, &4u32.to_le_bytes()).unwrap();
+        assert_eq!(u32::from_le_bytes(out.try_into().unwrap()), 0x1238);
+    }
+
+    #[test]
+    fn rel32_call() {
+        // call at 0x140001000: E8 <field at 0x140001001>; target 0x140001100.
+        let r = input(amd64::REL32, BASE + 0x1100, BASE + 0x1001);
+        let out = apply(&r, &[0; 4]).unwrap();
+        assert_eq!(i32::from_le_bytes(out.try_into().unwrap()), 0xfb);
+        // Backwards jump gives a negative displacement.
+        let r = input(amd64::REL32, BASE + 0x1000, BASE + 0x1101);
+        let out = apply(&r, &[0; 4]).unwrap();
+        assert_eq!(i32::from_le_bytes(out.try_into().unwrap()), -0x105);
+    }
+
+    #[test]
+    fn rel32_n_accounts_for_trailing_bytes() {
+        // e.g. `cmp dword ptr [rip+x], imm8`: 1 byte after the displacement => REL32_1.
+        let r = input(amd64::REL32_1, BASE + 0x2000, BASE + 0x1000);
+        let out = apply(&r, &[0; 4]).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(out.try_into().unwrap()),
+            0x2000 - 0x1000 - 5
+        );
+    }
+
+    #[test]
+    fn rel32_out_of_range_is_error() {
+        let r = input(amd64::REL32, BASE + 0x1_0000_0000, BASE);
+        assert!(matches!(
+            apply(&r, &[0; 4]),
+            Err(RelocError::Rel32OutOfRange(_))
+        ));
+    }
+
+    #[test]
+    fn addr32_requires_low_address() {
+        let r = input(amd64::ADDR32, BASE, 0);
+        assert!(matches!(
+            apply(&r, &[0; 4]),
+            Err(RelocError::Addr32OutOfRange(_))
+        ));
+        let mut r = input(amd64::ADDR32, 0x40_1000, 0);
+        r.image_base = 0x40_0000;
+        assert_eq!(apply(&r, &[0; 4]).unwrap(), 0x40_1000u32.to_le_bytes());
+    }
+
+    #[test]
+    fn section_and_secrel() {
+        let r = input(amd64::SECTION, BASE + 0x2010, 0);
+        assert_eq!(apply(&r, &[0; 2]).unwrap(), 2u16.to_le_bytes());
+        let r = input(amd64::SECREL, BASE + 0x2010, 0);
+        assert_eq!(
+            apply(&r, &4u32.to_le_bytes()).unwrap(),
+            0x14u32.to_le_bytes()
+        );
+        // Absolute symbol => "number of sections + 1".
+        let mut r = input(amd64::SECTION, 0, 0);
+        r.target = Addr::Abs(0);
+        assert_eq!(apply(&r, &[0; 2]).unwrap(), 5u16.to_le_bytes());
+    }
+
+    #[test]
+    fn unsupported_kind() {
+        let r = input(0x99, 0, 0);
+        assert_eq!(apply(&r, &[0; 4]), Err(RelocError::Unsupported(0x99)));
+    }
+
+    #[test]
+    fn base_reloc_blocks() {
+        use base_reloc::DIR64;
+        assert!(encode_base_relocs(&[]).is_empty());
+        let out = encode_base_relocs(&[(0x3010, DIR64), (0x3020, DIR64)]);
+        assert_eq!(out, [0x00, 0x30, 0, 0, 12, 0, 0, 0, 0x10, 0xa0, 0x20, 0xa0]);
+        // Odd entry count => padded with an ABSOLUTE entry; second page => second block.
+        let out = encode_base_relocs(&[(0x3010, DIR64), (0x5008, DIR64)]);
+        assert_eq!(
+            out,
+            [
+                0x00, 0x30, 0, 0, 12, 0, 0, 0, 0x10, 0xa0, 0, 0, //
+                0x00, 0x50, 0, 0, 12, 0, 0, 0, 0x08, 0xa0, 0, 0,
+            ]
+        );
+    }
+
+    #[test]
+    fn pdata_sorted_by_begin_address() {
+        let entry = |b: u32| {
+            let mut e = [0u8; 12];
+            e[..4].copy_from_slice(&b.to_le_bytes());
+            e[4..8].copy_from_slice(&(b + 0x10).to_le_bytes());
+            e
+        };
+        let mut data: Vec<u8> = [0x3000, 0x1000, 0x2000]
+            .into_iter()
+            .flat_map(entry)
+            .collect();
+        sort_pdata(&mut data);
+        let begins: Vec<u32> = data
+            .chunks_exact(12)
+            .map(|e| u32::from_le_bytes(e[..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(begins, [0x1000, 0x2000, 0x3000]);
+    }
+
+    #[test]
+    fn dos_stub() {
+        let h = dos_header();
+        assert_eq!(&h[..2], b"MZ");
+        assert_eq!(
+            u32::from_le_bytes(h[0x3c..0x40].try_into().unwrap()),
+            0x80,
+            "e_lfanew"
+        );
+        assert!(h.windows(10).any(|w| w == b"DOS mode.\r"));
+    }
 }

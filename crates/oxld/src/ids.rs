@@ -207,3 +207,35 @@ impl<I: Idx, T> IndexMut<I> for IndexVec<I, T> {
         &mut self.raw[i.index()]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newtypes_are_zero_cost() {
+        assert_eq!(size_of::<SymId>(), size_of::<u32>());
+        assert_eq!(size_of::<SectionNumber>(), size_of::<u32>());
+    }
+
+    #[test]
+    fn section_number_is_one_based() {
+        assert_eq!(SectionNumber(3).to_index(), Some(2));
+        assert_eq!(SectionNumber(0).to_index(), None);
+        assert_eq!(SectionNumber::from_index(2), SectionNumber(3));
+    }
+
+    #[test]
+    fn index_vec() {
+        let mut v: IndexVec<SymId, &str> = IndexVec::new();
+        let a = v.push("a");
+        let b = v.push("b");
+        assert_eq!((a, b), (SymId(0), SymId(1)));
+        assert_eq!(v[b], "b");
+        assert_eq!(v.next_id(), SymId(2));
+        assert!(SymId::NONE.is_none());
+        assert_eq!(SymId::NONE.get(), None);
+        let pairs: Vec<_> = v.iter_enumerated().map(|(i, s)| (i.0, *s)).collect();
+        assert_eq!(pairs, [(0, "a"), (1, "b")]);
+    }
+}
