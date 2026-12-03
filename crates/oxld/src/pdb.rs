@@ -1732,7 +1732,7 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
         .collect::<Vec<_>>()
         .into_par_iter()
         .map(|fi| {
-            let map = types.maps.get(fi.index()).and_then(Option::as_ref);
+            let map = types.map(fi);
             build_module(&ctx, fi, layout, map, &types.ipi).unwrap_or_else(|e| {
                 // Bad debug info must not fail the link (link.exe: LNK4099-like warning).
                 warn(

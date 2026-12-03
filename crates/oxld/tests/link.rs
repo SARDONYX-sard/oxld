@@ -907,39 +907,62 @@ fn msvc_pdb_symbols_and_lines() {
         eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
         return;
     };
-    let dir = tempfile::tempdir().unwrap();
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    std::fs::copy(fixtures.join("pdb_main.c"), dir.path().join("pdb_main.c")).unwrap();
-    msvc(
-        env,
-        dir.path(),
-        "cl.exe",
-        &["/nologo", "/c", "/Z7", "/Od", "pdb_main.c"],
-    );
-    let oxld = env!("CARGO_BIN_EXE_oxld");
-    let mut outputs = Vec::new();
-    for (linker, exe) in [(oxld, "ox.exe"), ("link.exe", "ms.exe")] {
-        let out_arg = format!("/OUT:{exe}");
-        let args = [
-            "/nologo",
-            "/DEBUG",
-            "/INCREMENTAL:NO",
-            "pdb_main.obj",
-            "dbghelp.lib",
-            &out_arg,
-        ];
-        msvc(env, dir.path(), linker, &args);
-        let out = run(&dir.path().join(exe));
-        assert!(out.status.success(), "{exe}: {out:?}");
-        outputs.push(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"));
+    // /Z7 keeps the types in the object; /Zi (MSVC's default) in a
+    // separate "type server" PDB (`vc140.pdb`) that the linker must read.
+    for debug_flag in ["/Z7", "/Zi"] {
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        std::fs::copy(fixtures.join("pdb_main.c"), dir.path().join("pdb_main.c")).unwrap();
+        msvc(
+            env,
+            dir.path(),
+            "cl.exe",
+            &["/nologo", "/c", debug_flag, "/Od", "pdb_main.c"],
+        );
+        let oxld = env!("CARGO_BIN_EXE_oxld");
+        let mut outputs = Vec::new();
+        for (linker, exe) in [(oxld, "ox.exe"), ("link.exe", "ms.exe")] {
+            let out_arg = format!("/OUT:{exe}");
+            let args = [
+                "/nologo",
+                "/DEBUG",
+                "/INCREMENTAL:NO",
+                "pdb_main.obj",
+                "dbghelp.lib",
+                &out_arg,
+            ];
+            msvc(env, dir.path(), linker, &args);
+            let out = run(&dir.path().join(exe));
+            assert!(out.status.success(), "{exe}: {out:?}");
+            outputs.push(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"));
+        }
+        // symtype 3 = SymPdb; tag 11 = SymTagUDT.
+        assert_eq!(
+            outputs[0],
+            "symtype 3 lines 1\nsym helper+1\nline pdb_main.c:15\nvar global_value\n\
+             static static_counter\ntype Point size 16\nvar g_point size 16 tag 11\n5\n",
+            "{debug_flag}"
+        );
+        assert_eq!(outputs[0], outputs[1], "oxld vs link.exe ({debug_flag})");
+
+        if debug_flag == "/Zi" {
+            // Without the type server PDB: a warning, and the link still works.
+            std::fs::remove_file(dir.path().join("vc140.pdb")).unwrap();
+            let args = [
+                "/nologo",
+                "/DEBUG",
+                "pdb_main.obj",
+                "dbghelp.lib",
+                "/OUT:nopdb.exe",
+            ];
+            let out = msvc(env, dir.path(), oxld, &args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("warning LNK4099: PDB 'vc140.pdb' was not found"),
+                "{stderr}"
+            );
+        }
     }
-    // symtype 3 = SymPdb; tag 11 = SymTagUDT.
-    assert_eq!(
-        outputs[0],
-        "symtype 3 lines 1\nsym helper+1\nline pdb_main.c:15\nvar global_value\n\
-         static static_counter\ntype Point size 16\nvar g_point size 16 tag 11\n5\n"
-    );
-    assert_eq!(outputs[0], outputs[1], "oxld vs link.exe");
 }
 
 /// `.res` input and `/MANIFEST:EMBED`: the program finds every resource,

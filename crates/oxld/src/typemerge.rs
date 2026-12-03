@@ -25,9 +25,13 @@
 //! The per-object result is a [`TypeMap`]: object index -> merged index, used
 //! to rewrite the type indices inside that object's symbols.
 //!
-//! Objects compiled with `/Zi` keep their types in a separate PDB
-//! (`LF_TYPESERVER2`) and precompiled-header objects share them (`LF_PRECOMP`);
-//! neither is supported, so their symbols lose type information.
+//! Objects compiled with `/Zi` (MSVC's default) keep their types in a
+//! separate "type server" PDB instead: their `.debug$T` holds a single
+//! `LF_TYPESERVER2` record naming it (e.g. `x64\Debug\vc140.pdb`). That
+//! PDB's TPI and IPI are read and merged once for all objects that use it
+//! (see [`TypeSource`]); if it is missing, link.exe's LNK4099 warning is
+//! printed and the object's symbols lose type information. Objects using a
+//! precompiled header's types (`LF_PRECOMP`) are not supported (same effect).
 //!
 //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! The positions of type indices in each record follow LLVM's
@@ -39,7 +43,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::ids::FileId;
+use crate::ids::{FileId, Idx};
 use crate::pdb::{cstr_at, hash_v1, rd16, rd32, wr16, wr32};
 use crate::resolve::Linker;
 
@@ -443,27 +447,58 @@ pub(crate) fn type_record_hash(rec: &[u8]) -> u32 {
     }
 }
 
-/// Object type index -> merged index, for one object. Entry `i` is for
-/// object index `0x1000 + i`; the value is a merged index with
+/// One list of type records merged as a unit: an object's own `.debug$T`
+/// (/Z7), or the TPI and IPI of a type server PDB (/Zi), which many objects
+/// share and which is merged only once.
+///
+/// Records are addressed by "position" in `recs`. In an object, type and ID
+/// records share one numbering (`0x1000 + position`). A type server numbers
+/// them separately: its TPI records come first in `recs`, then its IPI
+/// records, and `split` is the TPI count.
+/// - e.g. with 3 TPI and 2 IPI records (`split = Some(3)`), type index
+///   0x1002 is position 2 and ID index 0x1001 is position 3 + 1 = 4.
+pub(crate) struct TypeSource<'a> {
+    pub recs: Vec<&'a [u8]>,
+    pub split: Option<usize>,
+}
+
+/// The position (see [`TypeSource`]) of the record that index `ti`, used as
+/// `kind`, refers to, if it is below `len`. `None` for built-in indices
+/// (< 0x1000) and for indices out of range.
+fn ref_position(split: Option<usize>, len: usize, ti: u32, kind: RefKind) -> Option<usize> {
+    let i = ti.checked_sub(FIRST_INDEX)? as usize;
+    let pos = match (split, kind) {
+        (None, _) => i,
+        (Some(n), RefKind::Type) => (i < n).then_some(i)?,
+        (Some(n), RefKind::Id) => n.checked_add(i)?,
+    };
+    (pos < len).then_some(pos)
+}
+
+/// Source index -> merged index, for one [`TypeSource`]. Entry `p` is for
+/// the record at position `p`; the value is a merged index with
 /// [`TypeMap::ID_BIT`] set for IPI records, or 0 if the record was invalid.
 pub(crate) struct TypeMap {
     map: Vec<u32>,
+    /// The source's `split` (separate TPI/IPI numbering for a type server).
+    split: Option<usize>,
 }
 
 impl TypeMap {
     /// Marks an entry as an IPI index (type indices never reach bit 31).
     const ID_BIT: u32 = 0x8000_0000;
 
-    /// The merged index for an object index referenced as `kind`. Built-in
+    /// The merged index for a source index referenced as `kind`. Built-in
     /// types map to themselves; anything unknown, or of the wrong stream,
     /// maps to 0 ("no type").
     pub fn get(&self, ti: u32, kind: RefKind) -> u32 {
         if ti < FIRST_INDEX {
             return ti;
         }
-        let Some(&m) = self.map.get((ti - FIRST_INDEX) as usize) else {
+        let Some(pos) = ref_position(self.split, self.map.len(), ti, kind) else {
             return 0;
         };
+        let m = self.map[pos];
         let is_id = m & Self::ID_BIT != 0;
         if is_id == (kind == RefKind::Id) {
             m & !Self::ID_BIT
@@ -473,53 +508,293 @@ impl TypeMap {
     }
 }
 
-/// Merged TPI/IPI and the per-object maps.
+/// Merged TPI/IPI and the maps to rewrite each object's symbols.
 #[derive(Default)]
 pub(crate) struct MergedTypes {
     pub tpi: TypeStream,
     pub ipi: TypeStream,
-    /// Indexed by file; `None` if the object has no usable `.debug$T`.
-    pub maps: Vec<Option<TypeMap>>,
+    /// One per merged [`TypeSource`].
+    maps: Vec<TypeMap>,
+    /// Indexed by file: index into `maps`, or `None` if the object has no
+    /// usable types. Objects using the same type server share one map.
+    file_map: Vec<Option<usize>>,
 }
 
-/// The records of an object's `.debug$T`, or `None` if it has none, it is
-/// malformed, or its types live elsewhere (type server / precompiled header).
-fn object_types(lk: &Linker, fi: FileId) -> Option<Vec<&'static [u8]>> {
+impl MergedTypes {
+    /// The map for the type indices in object `fi`'s symbols, if it has types.
+    pub fn map(&self, fi: FileId) -> Option<&TypeMap> {
+        let i = (*self.file_map.get(fi.index())?)?;
+        self.maps.get(i)
+    }
+}
+
+/// Where an object's types are.
+enum ObjTypes {
+    /// None usable (no `.debug$T`, malformed, or precompiled header).
+    None,
+    /// In its own `.debug$T` (/Z7).
+    Inline(Vec<&'static [u8]>),
+    /// In a type server PDB (/Zi): `LF_TYPESERVER2 { guid, age, name }`.
+    /// - e.g. `name = "D:\\proj\\x64\\Release\\vc140.pdb"`.
+    Server { guid: [u8; 16], name: &'static str },
+}
+
+/// Finds an object's type records (see [`ObjTypes`]).
+fn object_types(lk: &Linker, fi: FileId) -> ObjTypes {
     let f = &lk.files[fi];
     if f.sections.iter().any(|s| s.name == ".debug$P") {
-        return None;
+        return ObjTypes::None;
     }
-    let data: &'static [u8] = f.sections.iter().find(|s| s.name == ".debug$T")?.data;
-    if rd32(data, 0) != Some(4) {
-        return None; // not CodeView C13 (`CV_SIGNATURE_C13`)
+    let Some(sec) = f.sections.iter().find(|s| s.name == ".debug$T") else {
+        return ObjTypes::None;
+    };
+    let Some(recs) = split_records(sec.data, 4) else {
+        return ObjTypes::None;
+    };
+    if rd32(sec.data, 0) != Some(4) {
+        return ObjTypes::None; // not CodeView C13 (`CV_SIGNATURE_C13`)
     }
+    match recs.first().and_then(|r| rd16(r, 2)) {
+        Some(LF_TYPESERVER2) => {
+            // Body: GUID (16 bytes), age (u32), NUL-terminated name.
+            let rec = recs[0];
+            let Some(guid) = rec.get(4..20).and_then(|g| <[u8; 16]>::try_from(g).ok()) else {
+                return ObjTypes::None;
+            };
+            match std::str::from_utf8(cstr_at(rec, 24)) {
+                Ok(name) => ObjTypes::Server { guid, name },
+                Err(_) => ObjTypes::None,
+            }
+        }
+        Some(LF_PRECOMP) => ObjTypes::None,
+        _ => ObjTypes::Inline(recs),
+    }
+}
+
+/// Splits `data[start..]` into length-prefixed CodeView records.
+/// `None` if a record is cut off or shorter than its kind field.
+fn split_records(data: &[u8], start: usize) -> Option<Vec<&[u8]>> {
     let mut recs = Vec::new();
-    let mut off = 4usize;
+    let mut off = start;
     while off < data.len() {
         let len = usize::from(rd16(data, off)?);
         let end = off.checked_add(2)?.checked_add(len)?;
-        let rec = data.get(off..end).filter(|_| len >= 2)?;
-        if recs.is_empty() && matches!(rd16(rec, 2), Some(LF_TYPESERVER2 | LF_PRECOMP)) {
-            return None;
-        }
-        recs.push(rec);
+        recs.push(data.get(off..end).filter(|_| len >= 2)?);
         off = end;
     }
     Some(recs)
 }
 
-/// Merges the `.debug$T` of every object, in command-line order (so the
-/// result is deterministic).
+/// The streams of an MSF file (the container format of a PDB; see the
+/// layout in [`crate::pdb`]), copied into contiguous buffers. Only the
+/// streams numbered in `wanted` are read; the others are empty.
+/// `None` if the file is not an MSF 7.0 file or is truncated.
+fn read_msf(data: &[u8], wanted: &[usize]) -> Option<Vec<Vec<u8>>> {
+    const MAGIC: &[u8] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0";
+    if !data.starts_with(MAGIC) {
+        return None;
+    }
+    // Superblock after the magic: block size, free block map block, block
+    // count, directory size in bytes, unknown, block holding the list of
+    // directory blocks.
+    let bs = rd32(data, 32)? as usize;
+    let dir_bytes = rd32(data, 44)? as usize;
+    let map_addr = rd32(data, 52)? as usize;
+    if bs == 0 {
+        return None;
+    }
+    // Concatenates the given blocks and truncates to `size` bytes.
+    let gather = |blocks: &mut dyn Iterator<Item = Option<u32>>, size: usize| -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(size);
+        for b in blocks {
+            let start = (b? as usize).checked_mul(bs)?;
+            out.extend_from_slice(data.get(start..start.checked_add(bs)?)?);
+        }
+        out.truncate(size);
+        (out.len() == size).then_some(out)
+    };
+    let blocks_for = |size: usize| size.div_ceil(bs);
+    // The directory: stream count, stream sizes, then each stream's blocks.
+    let map = map_addr.checked_mul(bs)?;
+    let dir = gather(
+        &mut (0..blocks_for(dir_bytes)).map(|i| rd32(data, map.checked_add(i.checked_mul(4)?)?)),
+        dir_bytes,
+    )?;
+    let count = rd32(&dir, 0)? as usize;
+    let mut off = 4usize.checked_add(count.checked_mul(4)?)?;
+    let mut streams = Vec::with_capacity(count.min(dir.len() / 4));
+    for s in 0..count {
+        let size = rd32(&dir, 4 + s * 4)?; // s < count, and the sizes fit in `dir`
+        // 0xFFFFFFFF marks a deleted stream (no blocks).
+        let size = if size == u32::MAX { 0 } else { size as usize };
+        let n = blocks_for(size);
+        let first = off;
+        off = off.checked_add(n.checked_mul(4)?)?;
+        if wanted.contains(&s) {
+            let mut it = (0..n).map(|i| rd32(&dir, first + i * 4)); // within `off`
+            streams.push(gather(&mut it, size)?);
+        } else {
+            streams.push(Vec::new());
+        }
+    }
+    Some(streams)
+}
+
+/// PDB stream numbers read from a type server: info, TPI, IPI.
+const MSF_INFO: usize = 1;
+const MSF_TPI: usize = 2;
+const MSF_IPI: usize = 4;
+
+/// Loads the TPI and IPI of a type server PDB as one [`TypeSource`].
+/// `Err` says why it cannot be used.
+fn load_type_server(
+    path: &std::path::Path,
+    guid: &[u8; 16],
+) -> Result<TypeSource<'static>, &'static str> {
+    let data = std::fs::read(path).map_err(|_| "not found")?;
+    let streams = read_msf(&data, &[MSF_INFO, MSF_TPI, MSF_IPI]).ok_or("not a PDB")?;
+    // Info stream: version, signature, age, GUID (at 12).
+    let info = streams.get(MSF_INFO).ok_or("not a PDB")?;
+    if info.get(12..28) != Some(&guid[..]) {
+        return Err("signature mismatch");
+    }
+    // TPI/IPI stream: header (its size at 4, first index at 8), then records.
+    let records = |s: usize| -> Option<Vec<&'static [u8]>> {
+        let bytes = streams.get(s)?;
+        if bytes.is_empty() {
+            return Some(Vec::new()); // old PDB without IPI
+        }
+        if rd32(bytes, 8)? != FIRST_INDEX {
+            return None;
+        }
+        // Leaked: the records are borrowed until the PDB is written, like
+        // the input files.
+        let bytes: &'static [u8] = Box::leak(bytes.clone().into_boxed_slice());
+        split_records(bytes, rd32(bytes, 4)? as usize)
+    };
+    let tpi = records(MSF_TPI).ok_or("bad TPI stream")?;
+    let ipi = records(MSF_IPI).ok_or("bad IPI stream")?;
+    let split = tpi.len();
+    let mut recs = tpi;
+    recs.extend(ipi);
+    Ok(TypeSource {
+        recs,
+        split: Some(split),
+    })
+}
+
+/// Merges the types of every object, in command-line order (so the result
+/// is deterministic). A type server is merged where the first object using
+/// it is.
 pub(crate) fn merge(lk: &Linker) -> MergedTypes {
     // Splitting into records is independent per object: do it in parallel.
-    let inputs: Vec<Option<Vec<&'static [u8]>>> = lk
+    let found: Vec<ObjTypes> = lk
         .files
         .indices()
         .collect::<Vec<_>>()
         .into_par_iter()
         .map(|fi| object_types(lk, fi))
         .collect();
-    merge_objects(&inputs)
+
+    // Type servers: load each distinct one once, in parallel.
+    // Candidates, like link.exe: the recorded path, then the PDB's file name
+    // next to the object (or its archive).
+    // - e.g. `C:\build\vc140.pdb` for `lib\a.lib(x.obj)`: `C:\build\vc140.pdb`,
+    //   then `lib\vc140.pdb`.
+    let mut servers: Vec<(&'static str, [u8; 16], std::path::PathBuf)> = Vec::new();
+    let mut file_server: Vec<Option<usize>> = vec![None; found.len()];
+    for (fi, t) in found.iter().enumerate() {
+        let ObjTypes::Server { guid, name } = t else {
+            continue;
+        };
+        let i = servers
+            .iter()
+            .position(|(n, g, _)| n == name && g == guid)
+            .unwrap_or_else(|| {
+                let obj = &lk.files[FileId::from_usize(fi)].name;
+                // `lib\a.lib(x.obj)` -> `lib\a.lib`.
+                let container = obj
+                    .strip_suffix(')')
+                    .and_then(|s| s.rsplit_once('('))
+                    .map_or(obj.as_str(), |(a, _)| a);
+                let dir = std::path::Path::new(container)
+                    .parent()
+                    .unwrap_or(std::path::Path::new(""));
+                let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                servers.push((name, *guid, dir.join(file)));
+                servers.len() - 1
+            });
+        file_server[fi] = Some(i);
+    }
+    let loaded: Vec<Result<TypeSource<'static>, (&'static str, std::path::PathBuf)>> = servers
+        .par_iter()
+        .map(|(name, guid, near)| {
+            let first = std::path::Path::new(name);
+            match load_type_server(first, guid) {
+                Err("not found") => load_type_server(near, guid).map_err(|e| (e, near.clone())),
+                r => r.map_err(|e| (e, first.to_path_buf())),
+            }
+        })
+        .collect();
+    let mut loaded: Vec<Option<Result<TypeSource<'static>, _>>> =
+        loaded.into_iter().map(Some).collect();
+
+    // Sources in command-line order.
+    let mut sources: Vec<TypeSource<'static>> = Vec::new();
+    let mut server_source: Vec<Option<usize>> = vec![None; servers.len()];
+    let mut file_map: Vec<Option<usize>> = vec![None; found.len()];
+    for (fi, t) in found.into_iter().enumerate() {
+        match t {
+            ObjTypes::None => {}
+            ObjTypes::Inline(recs) => {
+                sources.push(TypeSource { recs, split: None });
+                file_map[fi] = Some(sources.len() - 1);
+            }
+            ObjTypes::Server { name, .. } => {
+                let si = file_server[fi].expect("server assigned above");
+                if let Some(r) = loaded[si].take() {
+                    match r {
+                        Ok(src) => {
+                            sources.push(src);
+                            server_source[si] = Some(sources.len() - 1);
+                        }
+                        Err(e) => loaded[si] = Some(Err(e)),
+                    }
+                }
+                file_map[fi] = server_source[si];
+                if let Some(Some(Err((why, path)))) = loaded.get(si) {
+                    // Same wording as link.exe; the object still links, without types.
+                    let obj = &lk.files[FileId::from_usize(fi)].name;
+                    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                    let (code, msg) = if *why == "not found" {
+                        (
+                            4099,
+                            format!(
+                                "PDB '{file}' was not found with '{obj}' or at '{}'; linking object as if no debug info",
+                                path.display()
+                            ),
+                        )
+                    } else {
+                        (
+                            4204,
+                            format!(
+                                "'{}' is missing debugging information for referencing module ({why}); linking object as if no debug info",
+                                path.display()
+                            ),
+                        )
+                    };
+                    crate::error::warn(obj, code, msg);
+                }
+            }
+        }
+    }
+    let (tpi, ipi, maps) = merge_sources(&sources);
+    MergedTypes {
+        tpi,
+        ipi,
+        maps,
+        file_map,
+    }
 }
 
 /// A record padded to 4 bytes with `LF_PAD` bytes (`0xF3 0xF2 0xF1`), as the
@@ -535,17 +810,17 @@ fn padded(rec: &[u8]) -> Vec<u8> {
     v
 }
 
-/// "Global hashes" of one object's records: a 128-bit hash of each record
+/// "Global hashes" of one source's records: a 128-bit hash of each record
 /// in which every type index is replaced by the hash of the record it points
 /// to. Two records get the same hash exactly when they would be identical
 /// after merging (barring a 2^-128 collision), wherever they come from, so
-/// hashes can be computed for all objects in parallel and deduplication
+/// hashes can be computed for all sources in parallel and deduplication
 /// becomes a hash table lookup (the "ghash" technique of lld).
-fn global_hashes(recs: &[&[u8]]) -> Vec<u128> {
-    let mut out: Vec<u128> = Vec::with_capacity(recs.len());
+fn global_hashes(src: &TypeSource) -> Vec<u128> {
+    let mut out: Vec<u128> = Vec::with_capacity(src.recs.len());
     let mut refs: Vec<(usize, RefKind)> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
-    for rec in recs {
+    for rec in &src.recs {
         let rec = padded(rec);
         let kind = rd16(&rec, 2).unwrap_or(0);
         refs.clear();
@@ -561,10 +836,9 @@ fn global_hashes(recs: &[&[u8]]) -> Vec<u128> {
             }
             buf.extend_from_slice(&rec[last..pos]);
             last = pos.saturating_add(4);
-            // The tag keeps built-in indices, references and invalid ones apart.
-            let target = ti
-                .checked_sub(FIRST_INDEX)
-                .and_then(|i| out.get(i as usize).copied());
+            // The tag keeps built-in indices, references and invalid ones
+            // apart. Only earlier records (positions < `out.len()`) count.
+            let target = ref_position(src.split, out.len(), ti, k).map(|p| out[p]);
             match (ti < FIRST_INDEX, target) {
                 (true, _) => {
                     buf.push(0);
@@ -604,50 +878,46 @@ impl Hasher for GhashHasher {
     }
 }
 
-/// Merges objects' type records (`None` = no usable types).
-fn merge_objects(inputs: &[Option<Vec<&[u8]>>]) -> MergedTypes {
-    // 1. Hash every record (parallel over objects).
-    let ghashes: Vec<Option<Vec<u128>>> = inputs
-        .par_iter()
-        .map(|o| o.as_deref().map(global_hashes))
-        .collect();
+/// Merges sources' type records: the TPI, the IPI, and one map per source.
+fn merge_sources(sources: &[TypeSource]) -> (TypeStream, TypeStream, Vec<TypeMap>) {
+    // 1. Hash every record (parallel over sources).
+    let ghashes: Vec<Vec<u128>> = sources.par_iter().map(global_hashes).collect();
 
     // 2. Number the distinct records in first-seen order (sequential: this
     //    decides the indices, so it must not depend on thread timing).
-    //    `sources` remembers (object, record) of each first occurrence.
-    let total: usize = ghashes.iter().flatten().map(Vec::len).sum();
+    //    `firsts` remembers (source, position) of each first occurrence.
+    let total: usize = ghashes.iter().map(Vec::len).sum();
     let mut seen: HashMap<u128, u32, BuildHasherDefault<GhashHasher>> =
         HashMap::with_capacity_and_hasher(total, BuildHasherDefault::default());
-    let mut sources: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
-    let mut maps: Vec<Option<TypeMap>> = Vec::with_capacity(inputs.len());
-    for (oi, (recs, hashes)) in inputs.iter().zip(&ghashes).enumerate() {
-        let (Some(recs), Some(hashes)) = (recs, hashes) else {
-            maps.push(None);
-            continue;
-        };
-        let mut map = Vec::with_capacity(recs.len());
-        for (ri, (rec, &h)) in recs.iter().zip(hashes).enumerate() {
+    let mut firsts: [Vec<(usize, usize)>; 2] = [Vec::new(), Vec::new()];
+    let mut maps: Vec<TypeMap> = Vec::with_capacity(sources.len());
+    for (si, (src, hashes)) in sources.iter().zip(&ghashes).enumerate() {
+        let mut map = Vec::with_capacity(src.recs.len());
+        for (ri, (rec, &h)) in src.recs.iter().zip(hashes).enumerate() {
             let is_id = is_id_kind(rd16(rec, 2).unwrap_or(0));
             let entry = *seen.entry(h).or_insert_with(|| {
-                let list = &mut sources[usize::from(is_id)];
-                list.push((oi, ri));
+                let list = &mut firsts[usize::from(is_id)];
+                list.push((si, ri));
                 // Fewer than 2^31 records: the PDB could not hold more.
                 let ti = FIRST_INDEX.wrapping_add((list.len() - 1) as u32);
                 if is_id { ti | TypeMap::ID_BIT } else { ti }
             });
             map.push(entry);
         }
-        maps.push(Some(TypeMap { map }));
+        maps.push(TypeMap {
+            map,
+            split: src.split,
+        });
     }
 
     // 3. Build each distinct record with its indices rewritten (parallel).
     let build = |list: &[(usize, usize)]| -> TypeStream {
         let records: Vec<Vec<u8>> = list
             .par_iter()
-            .map(|&(oi, ri)| {
-                let rec = inputs[oi].as_ref().map(|r| r[ri]).unwrap_or_default();
-                let map = maps[oi].as_ref().expect("object has types");
-                let mut v = padded(rec);
+            .map(|&(si, ri)| {
+                let src = &sources[si];
+                let map = &maps[si];
+                let mut v = padded(src.recs[ri]);
                 let mut refs = Vec::new();
                 type_record_refs(rd16(&v, 2).unwrap_or(0), &v[4..], &mut refs);
                 for (off, k) in refs {
@@ -655,7 +925,8 @@ fn merge_objects(inputs: &[Option<Vec<&[u8]>>]) -> MergedTypes {
                     if let Some(ti) = rd32(&v, pos) {
                         // Only earlier records are mapped (later ones: 0),
                         // matching what the hash assumed.
-                        let earlier = ti < FIRST_INDEX || ((ti - FIRST_INDEX) as usize) < ri;
+                        let earlier =
+                            ti < FIRST_INDEX || ref_position(src.split, ri, ti, k).is_some();
                         wr32(&mut v, pos, if earlier { map.get(ti, k) } else { 0 });
                     }
                 }
@@ -664,8 +935,8 @@ fn merge_objects(inputs: &[Option<Vec<&[u8]>>]) -> MergedTypes {
             .collect();
         TypeStream::from_records(records)
     };
-    let (tpi, ipi) = rayon::join(|| build(&sources[0]), || build(&sources[1]));
-    MergedTypes { tpi, ipi, maps }
+    let (tpi, ipi) = rayon::join(|| build(&firsts[0]), || build(&firsts[1]));
+    (tpi, ipi, maps)
 }
 
 #[cfg(test)]
@@ -730,17 +1001,40 @@ mod tests {
 
         let a = [arglist.clone(), proc_(0x1000)];
         let b = [func_id(0x1002), arglist.clone(), proc_(0x1001)];
-        let inputs = vec![
-            Some(a.iter().map(Vec::as_slice).collect::<Vec<_>>()),
-            None,
-            Some(b.iter().map(Vec::as_slice).collect()),
-        ];
-        let m = merge_objects(&inputs);
-        assert_eq!(m.tpi.len(), 2, "B's types deduplicated against A's");
-        assert_eq!(m.ipi.len(), 1);
-        assert_eq!(m.tpi.record(0x1001), Some(&proc_(0x1000)[..]));
-        assert!(m.maps[1].is_none());
-        let mb = m.maps[2].as_ref().unwrap();
+        // Object C uses a type server: TPI [arglist, procedure(0x1000)],
+        // IPI [func id(0, 0x1001)]. Same types and ID as A and B.
+        let c_tpi = [arglist.clone(), proc_(0x1000)];
+        let c_ipi = [func_id(0x1001)];
+        fn src(recs: &[Vec<u8>]) -> TypeSource<'_> {
+            TypeSource {
+                recs: recs.iter().map(Vec::as_slice).collect(),
+                split: None,
+            }
+        }
+        let mut c = src(&c_tpi);
+        c.recs.extend(c_ipi.iter().map(Vec::as_slice));
+        c.split = Some(2);
+        let (tpi, ipi, maps) = merge_sources(&[src(&a), src(&b), c]);
+        assert_eq!(tpi.len(), 2, "B's and C's types deduplicated against A's");
+        assert_eq!(ipi.len(), 2, "B's func id (forward ref) differs from C's");
+        assert_eq!(tpi.record(0x1001), Some(&proc_(0x1000)[..]));
+        let mc = &maps[2];
+        assert_eq!(mc.get(0x1001, RefKind::Type), 0x1001);
+        assert_eq!(
+            mc.get(0x1000, RefKind::Id),
+            0x1001,
+            "IPI numbered separately"
+        );
+        assert_eq!(mc.get(0x1001, RefKind::Id), 0, "unknown ID");
+        assert_eq!(rd32(ipi.record(0x1001).unwrap(), 8), Some(0x1001));
+        let m = MergedTypes {
+            tpi,
+            ipi,
+            maps,
+            file_map: vec![Some(0), None, Some(1)],
+        };
+        assert!(m.map(FileId::from_usize(1)).is_none());
+        let mb = m.map(FileId::from_usize(2)).unwrap();
         assert_eq!(mb.get(0x1002, RefKind::Type), 0x1001);
         assert_eq!(mb.get(0x1001, RefKind::Type), 0x1000);
         assert_eq!(mb.get(0x1000, RefKind::Id), 0x1000);
