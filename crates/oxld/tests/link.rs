@@ -298,23 +298,36 @@ fn dll_export_and_import_library() {
     );
     assert!(dir.path().join("math.lib").exists(), "default /IMPLIB");
 
+    // Ends with ExitProcess instead of returning from the entry point:
+    // loading a DLL may start loader worker threads, and returning only ends
+    // the main thread (the process would exit later with code 0).
     let mut b = ObjectBuilder::new(Machine::Amd64);
     let code = [
         0x48, 0x83, 0xec, 0x28, // sub rsp, 40
         0xb9, 2, 0, 0, 0, // mov ecx, 2
         0xba, 40, 0, 0, 0, // mov edx, 40
         0xe8, 0, 0, 0, 0, // call add   (thunk from math.lib)
-        0x48, 0x83, 0xc4, 0x28, // add rsp, 40
-        0xc3, // ret
+        0x89, 0xc1, // mov ecx, eax
+        0xe8, 0, 0, 0, 0,    // call ExitProcess
+        0xcc, // int3 (not reached)
     ];
     let t = b.add_section(".text", TEXT, &code);
     b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
     let add = b.add_symbol("add", 0, 0, sym_class::EXTERNAL);
+    let exit = b.add_symbol("ExitProcess", 0, 0, sym_class::EXTERNAL);
     b.add_reloc(t, 15, add, amd64::REL32);
+    b.add_reloc(t, 22, exit, amd64::REL32);
     write(dir.path(), "main.obj", &b.build());
+    write(dir.path(), "kernel32.lib", &kernel32_lib());
     link_ok(
         dir.path(),
-        &["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "main.obj", "math.lib"],
+        &[
+            "/ENTRY:start",
+            "/SUBSYSTEM:CONSOLE",
+            "main.obj",
+            "math.lib",
+            "kernel32.lib",
+        ],
     );
     assert_eq!(run(&dir.path().join("main.exe")).status.code(), Some(42));
 
