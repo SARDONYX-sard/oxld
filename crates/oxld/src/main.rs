@@ -25,6 +25,7 @@ mod ids;
 mod imports;
 mod layout;
 mod resolve;
+mod resources;
 mod symtab;
 mod writer;
 
@@ -123,6 +124,7 @@ fn run(args: Vec<String>) -> Result<()> {
     // The output name is needed before layout: the export table records it.
     let out = lk.config.out.clone().unwrap_or_else(|| default_output(&lk));
     lk.config.out = Some(out.clone());
+    lk.build_resources(&out)?;
     let mut layout = layout::layout(&mut lk, &referenced)?;
     t.phase("layout");
     let relocs = writer::build_base_relocs(&lk, &layout)?;

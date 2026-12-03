@@ -14,8 +14,8 @@ use std::path::PathBuf;
 
 use oxld_coff::consts::{Machine, Subsystem};
 
-use crate::bail;
 use crate::error::{Result, warn};
+use crate::{bail, err};
 
 /// Every option oxld understands, after parsing.
 ///
@@ -136,6 +136,36 @@ pub struct Config {
 
     /// `/NOIMPLIB`: do not write an import library even if there are exports.
     pub no_implib: bool,
+
+    /// `/MANIFEST[:EMBED[,ID=n]|:NO]`
+    ///
+    /// - Meaning: generate an application manifest, the XML Windows reads to
+    ///   decide e.g. whether the program needs admin rights (UAC) and which
+    ///   version of shared side-by-side DLLs (Common Controls) to load.
+    /// - Action: `EMBED` => stored as resource type 24 (RT_MANIFEST) in `.rsrc`;
+    ///   plain `/MANIFEST` => written next to the output as `<out>.manifest`.
+    /// - Range: default `NO` (no manifest; link.exe does the same when the
+    ///   option is absent). MSBuild passes `/MANIFEST /MANIFEST:EMBED`.
+    pub manifest: ManifestMode,
+    /// `ID=n` of `/MANIFEST:EMBED`: the resource name. Default 1 (EXE) / 2 (DLL).
+    pub manifest_id: Option<u16>,
+    /// `/MANIFESTUAC[:NO|:"level=... uiAccess=..."]`
+    ///
+    /// - Meaning: the UAC execution level written into the manifest.
+    /// - Range: `None` with `:NO` (no `<trustInfo>`); otherwise (level,
+    ///   uiAccess) as quoted XML attribute values. Default
+    ///   (`'asInvoker'`, `'false'`) = run with the caller's rights.
+    /// - e.g. `/MANIFESTUAC:"level='requireAdministrator' uiAccess='false'"`.
+    pub manifest_uac: Option<(String, String)>,
+    /// `/MANIFESTDEPENDENCY:attrs`: adds `<dependency>` with an
+    /// `<assemblyIdentity attrs />`, e.g. Common Controls v6:
+    /// `type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' ...`.
+    /// Also comes from `#pragma comment(linker, "/manifestdependency:...")`.
+    pub manifest_dependencies: Vec<String>,
+    /// `/MANIFESTFILE:path`: side-by-side manifest path. Default `<out>.manifest`.
+    pub manifest_file: Option<PathBuf>,
+    /// `/MANIFESTINPUT:path`: manifests to merge in (not supported yet: warns).
+    pub manifest_inputs: Vec<PathBuf>,
 
     /// `/BASE:address`
     ///
@@ -322,6 +352,12 @@ impl Default for Config {
             def_file: None,
             implib: None,
             no_implib: false,
+            manifest: ManifestMode::No,
+            manifest_id: None,
+            manifest_uac: Some(("'asInvoker'".into(), "'false'".into())),
+            manifest_dependencies: Vec::new(),
+            manifest_file: None,
+            manifest_inputs: Vec::new(),
             image_base: None,
             dynamic_base: true,
             high_entropy_va: true,
@@ -449,6 +485,64 @@ fn parse_pair(opt: &str, v: &str) -> Result<(String, String)> {
     }
 }
 
+/// Kind of application manifest to produce, see [`Config::manifest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestMode {
+    No,
+    SideBySide,
+    Embed,
+}
+
+/// Parses the value of `/MANIFEST:`: `EMBED[,ID=n]` or `NO`.
+fn parse_manifest(v: &str) -> Result<(ManifestMode, Option<u16>)> {
+    let bad = || err!("LINK", 1117, "syntax error in option 'MANIFEST:{v}'");
+    if v.eq_ignore_ascii_case("no") {
+        return Ok((ManifestMode::No, None));
+    }
+    let (kind, rest) = v.split_once(',').unwrap_or((v, ""));
+    if !kind.eq_ignore_ascii_case("embed") {
+        return Err(bad());
+    }
+    if rest.is_empty() {
+        return Ok((ManifestMode::Embed, None));
+    }
+    let id = rest
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("id="))
+        .and_then(|_| parse_int(&rest[3..]))
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(bad)?;
+    Ok((ManifestMode::Embed, Some(id)))
+}
+
+/// Parses the value of `/MANIFESTUAC:` (`NO`, or `level=X uiAccess=Y` in any
+/// order). Values are kept as XML attribute text: `asInvoker` gets quoted to
+/// `'asInvoker'`; already quoted values are kept as written.
+fn parse_manifest_uac(v: &str) -> Result<Option<(String, String)>> {
+    if v.eq_ignore_ascii_case("no") {
+        return Ok(None);
+    }
+    let quote = |s: &str| {
+        if s.starts_with(['\'', '"']) {
+            s.to_string()
+        } else {
+            format!("'{s}'")
+        }
+    };
+    let (mut level, mut ui) = ("'asInvoker'".to_string(), "'false'".to_string());
+    for part in v.split_whitespace() {
+        let (k, val) = part
+            .split_once('=')
+            .ok_or_else(|| err!("LINK", 1117, "syntax error in option 'MANIFESTUAC:{v}'"))?;
+        match k.to_ascii_lowercase().as_str() {
+            "level" => level = quote(val),
+            "uiaccess" => ui = quote(val),
+            _ => bail!("LINK", 1117, "syntax error in option 'MANIFESTUAC:{v}'"),
+        }
+    }
+    Ok(Some((level, ui)))
+}
+
 /// Parses a `[:NO]` suffix. e.g. `/DYNAMICBASE` => true, `/DYNAMICBASE:NO` => false.
 fn yes_no(v: Option<&str>) -> bool {
     !v.is_some_and(|v| v.eq_ignore_ascii_case("no"))
@@ -460,7 +554,13 @@ impl Config {
         let mut c = Self::default();
         for arg in args {
             let Some((name, value)) = split_option(arg) else {
-                c.inputs.push(PathBuf::from(arg));
+                // link.exe treats a `.def` input like `/DEF:`.
+                let p = PathBuf::from(arg);
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("def")) {
+                    c.def_file = Some(p);
+                } else {
+                    c.inputs.push(p);
+                }
                 continue;
             };
             // Helper: the option requires a value.
@@ -493,6 +593,18 @@ impl Config {
                 "def" => c.def_file = Some(PathBuf::from(req()?)),
                 "implib" => c.implib = Some(PathBuf::from(req()?)),
                 "noimplib" => c.no_implib = true,
+                "manifest" => match value {
+                    None => {
+                        if c.manifest == ManifestMode::No {
+                            c.manifest = ManifestMode::SideBySide;
+                        }
+                    }
+                    Some(v) => (c.manifest, c.manifest_id) = parse_manifest(v)?,
+                },
+                "manifestuac" => c.manifest_uac = parse_manifest_uac(value.unwrap_or(""))?,
+                "manifestdependency" => c.manifest_dependencies.push(req()?.to_string()),
+                "manifestfile" => c.manifest_file = Some(PathBuf::from(req()?)),
+                "manifestinput" => c.manifest_inputs.push(PathBuf::from(req()?)),
                 "base" => match parse_int(req()?) {
                     Some(b) => c.image_base = Some(b),
                     None => bail!("LINK", 1147, "invalid number specified with option '/BASE'"),
@@ -524,11 +636,6 @@ impl Config {
                 "nologo"
                 | "incremental"
                 | "errorreport"
-                | "manifest"
-                | "manifestfile"
-                | "manifestuac"
-                | "manifestdependency"
-                | "manifestinput"
                 | "allowisolation"
                 | "tlbid"
                 | "pdb"
@@ -613,6 +720,8 @@ pub struct Directives {
     pub fail_if_mismatch: Vec<(String, String)>,
     /// `/EXPORT:...` from `__declspec(dllexport)`. e.g. `/EXPORT:?f@@YAXXZ`.
     pub exports: Vec<crate::exports::ExportSpec>,
+    /// `/MANIFESTDEPENDENCY:...` from `#pragma comment(linker, ...)`.
+    pub manifest_dependencies: Vec<String>,
 }
 
 impl Directives {
@@ -638,12 +747,12 @@ impl Directives {
                 "alternatename" => d.alternate_names.push(parse_pair("/ALTERNATENAME", v)?),
                 "merge" => d.merges.push(parse_pair("/MERGE", v)?),
                 "failifmismatch" => d.fail_if_mismatch.push(parse_pair("/FAILIFMISMATCH", v)?),
+                "manifestdependency" => d.manifest_dependencies.push(v.to_string()),
                 "export" => d.exports.push(crate::exports::ExportSpec::parse(v)?),
                 // TODO: /SECTION, /GUARDSYM.
-                "section" | "guardsym" | "manifestdependency" | "editandcontinue"
-                | "throwingnew" | "disallowlib" | "entry" | "subsystem" | "stack" | "heap"
-                | "release" | "incremental" | "opt" | "ignore" | "cetcompat" | "inferasanlibs"
-                | "dependentloadflag" => {}
+                "section" | "guardsym" | "editandcontinue" | "throwingnew" | "disallowlib"
+                | "entry" | "subsystem" | "stack" | "heap" | "release" | "incremental" | "opt"
+                | "ignore" | "cetcompat" | "inferasanlibs" | "dependentloadflag" => {}
                 _ => warn(
                     origin,
                     4229,

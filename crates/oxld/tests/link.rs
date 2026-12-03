@@ -351,6 +351,68 @@ fn undefined_export_is_lnk2001() {
     assert!(err.contains("LNK2001") && err.contains("missing"), "{err}");
 }
 
+/// A `.res` file with one `RCDATA` resource (type 10, ID 1, en-US), as rc.exe writes it.
+fn res_file(data: &[u8]) -> Vec<u8> {
+    let mut v = oxld_coff::res::RES_MAGIC.to_vec();
+    v.extend((data.len() as u32).to_le_bytes()); // DataSize
+    v.extend(32u32.to_le_bytes()); // HeaderSize
+    v.extend([0xff, 0xff, 10, 0, 0xff, 0xff, 1, 0]); // Type = 10, Name = 1
+    v.extend(0u32.to_le_bytes()); // DataVersion
+    v.extend(0x30u16.to_le_bytes()); // MemoryFlags
+    v.extend(1033u16.to_le_bytes()); // LanguageId
+    v.extend([0; 8]); // Version, Characteristics
+    v.extend(data);
+    while v.len() % 4 != 0 {
+        v.push(0);
+    }
+    v
+}
+
+/// A `.res` named `.lib` (what the `winres` crate passes), plain `/MANIFEST`
+/// (a side-by-side manifest file), and a `.def` file given as an input.
+#[test]
+fn res_input_side_by_side_manifest_and_def_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    b.add_symbol("helper", 0, t as i32, sym_class::EXTERNAL);
+    write(dir.path(), "r.obj", &b.build());
+    write(dir.path(), "resource.lib", &res_file(b"payload"));
+    write(dir.path(), "r.def", b"EXPORTS\n  helper\n");
+    link_ok(
+        dir.path(),
+        &[
+            "/ENTRY:start",
+            "/SUBSYSTEM:CONSOLE",
+            "/MANIFEST",
+            "/MANIFESTUAC:level=requireAdministrator",
+            // Not `r.exe.manifest`: Windows would honor it and refuse to start
+            // the test program without elevation (ERROR_ELEVATION_REQUIRED).
+            "/MANIFESTFILE:side.manifest",
+            "r.obj",
+            "resource.lib",
+            "r.def",
+        ],
+    );
+    let exe = std::fs::read(dir.path().join("r.exe")).unwrap();
+    let rsrc = normalized_rsrc(&exe);
+    assert!(
+        rsrc.windows(7).any(|w| w == b"payload"),
+        "resource embedded"
+    );
+    let manifest = std::fs::read_to_string(dir.path().join("side.manifest")).unwrap();
+    assert!(
+        manifest.contains("level='requireAdministrator' uiAccess='false'"),
+        "{manifest}"
+    );
+    assert!(
+        exe.windows(7).any(|w| w == b"helper\0"),
+        ".def input exported"
+    );
+    assert_eq!(run(&dir.path().join("r.exe")).status.code(), Some(0));
+}
+
 #[test]
 fn undefined_symbol_is_lnk2019() {
     let dir = tempfile::tempdir().unwrap();
@@ -661,4 +723,110 @@ fn msvc_cpp_dll_exports() {
     for (variant, out) in &outputs[1..] {
         assert_eq!(out, &outputs[0].1, "{variant} differs from link.exe");
     }
+}
+
+/// Returns the resource section of a PE image with every data-entry RVA made
+/// relative to the section, so images with different layouts compare equal.
+fn normalized_rsrc(image: &[u8]) -> Vec<u8> {
+    let u16_at = |b: &[u8], o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap());
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let pe = u32_at(image, 0x3c) as usize;
+    let nsec = u16_at(image, pe + 6) as usize;
+    let opt = pe + 24;
+    let sections = opt + u16_at(image, pe + 20) as usize;
+    let (rva, size) = (u32_at(image, opt + 112 + 16), u32_at(image, opt + 112 + 20));
+    let off = (0..nsec)
+        .map(|i| sections + 40 * i)
+        .find(|&h| u32_at(image, h + 12) == rva)
+        .map(|h| u32_at(image, h + 20) as usize)
+        .expect("resource directory at a section start");
+    let mut r = image[off..off + size as usize].to_vec();
+    // Walk the tree; rewrite each data entry's RVA as an offset.
+    let mut stack = vec![0usize];
+    while let Some(d) = stack.pop() {
+        let n = u16_at(&r, d + 12) as usize + u16_at(&r, d + 14) as usize;
+        for i in 0..n {
+            let to = u32_at(&r, d + 16 + 8 * i + 4);
+            if to & 0x8000_0000 != 0 {
+                stack.push((to & 0x7fff_ffff) as usize);
+            } else {
+                let e = to as usize;
+                let v = u32_at(&r, e) - rva;
+                r[e..e + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    r
+}
+
+/// `.res` input and `/MANIFEST:EMBED`: the program finds every resource,
+/// and the `.rsrc` section is byte-identical to link.exe's. Also links the
+/// cvtres.exe-converted object (`.rsrc$01/$02` sections) instead of the `.res`.
+#[test]
+fn msvc_resources_and_manifest() {
+    let Some(env) = msvc_env() else {
+        eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for f in ["res.rc", "res_main.c"] {
+        std::fs::copy(fixtures.join(f), dir.path().join(f)).unwrap();
+    }
+    msvc(env, dir.path(), "rc.exe", &["/nologo", "res.rc"]);
+    msvc(
+        env,
+        dir.path(),
+        "cvtres.exe",
+        &["/nologo", "/machine:x64", "/out:res_obj.obj", "res.res"],
+    );
+    msvc(
+        env,
+        dir.path(),
+        "cl.exe",
+        &["/nologo", "/c", "/O2", "/MD", "res_main.c"],
+    );
+
+    let oxld = env!("CARGO_BIN_EXE_oxld");
+    let common = [
+        "/nologo",
+        "res_main.obj",
+        "user32.lib",
+        "/MANIFEST:EMBED",
+        "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'",
+    ];
+    let mut outputs = Vec::new();
+    for (exe, linker, input) in [
+        ("ms.exe", "link.exe", "res.res"),
+        ("ox.exe", oxld, "res.res"),
+        ("ox_cvtres.exe", oxld, "res_obj.obj"),
+    ] {
+        let out_arg = format!("/OUT:{exe}");
+        let mut args = common.to_vec();
+        args.extend([input, out_arg.as_str()]);
+        if input.ends_with(".obj") {
+            args.retain(|a| !a.starts_with("/MANIFEST")); // cannot be combined with an object .rsrc
+        }
+        msvc(env, dir.path(), linker, &args);
+        let out = run(&dir.path().join(exe));
+        assert!(out.status.success(), "{exe}: {out:?}");
+        outputs.push(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"));
+    }
+    assert!(
+        outputs[0].starts_with("hello world\nabc\nseven\nnana\nxyz\nmanifest: "),
+        "{outputs:?}"
+    );
+    assert_eq!(outputs[1], outputs[0], "oxld vs link.exe");
+    assert!(outputs[2].ends_with("manifest: 0 bytes\n"), "{outputs:?}");
+    assert_eq!(
+        outputs[2].lines().take(5).collect::<Vec<_>>(),
+        outputs[0].lines().take(5).collect::<Vec<_>>()
+    );
+
+    let ms = std::fs::read(dir.path().join("ms.exe")).unwrap();
+    let ox = std::fs::read(dir.path().join("ox.exe")).unwrap();
+    assert!(
+        normalized_rsrc(&ms) == normalized_rsrc(&ox),
+        ".rsrc differs from link.exe's"
+    );
 }

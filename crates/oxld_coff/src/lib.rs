@@ -37,6 +37,7 @@ pub mod bytes;
 pub mod consts;
 pub mod import;
 pub mod object;
+pub mod res;
 
 /// Error produced while parsing a malformed file.
 ///

@@ -65,6 +65,8 @@ pub enum ChunkSource {
     ImportTables,
     /// The export table (`.edata`) of a DLL.
     Exports,
+    /// The resource tree built from `.res` inputs and the manifest (`.rsrc`).
+    Resources,
 }
 
 /// The unit of layout: a contiguous block placed in an output section.
@@ -119,6 +121,8 @@ pub struct Layout {
     /// Export table layout and its chunk (`ChunkId::NONE` without exports).
     pub exports: Option<ExportTable>,
     pub edata_chunk: ChunkId,
+    /// Resource tree (`.rsrc`), if there are `.res` inputs or an embedded manifest.
+    pub resources: Option<crate::resources::ResourceTable>,
     /// Size of all headers, rounded to `FILE_ALIGN`.
     pub headers_size: u32,
     pub image_size: u32,
@@ -426,6 +430,32 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         });
     }
 
+    let resources = lk.resource_table.take();
+    if let Some(t) = &resources {
+        // A `.rsrc` from an object (made by cvtres.exe) cannot be combined with
+        // the tree built here: there would be two root directories.
+        if let Some(f) = lk.files.iter().find(|f| {
+            f.sections
+                .iter()
+                .any(|s| s.live && output_section_name(s.name, &[]) == ".rsrc")
+        }) {
+            bail!(
+                f.name,
+                1123,
+                "resources in an object file (.rsrc) cannot be combined with .res files or /MANIFEST:EMBED"
+            );
+        }
+        chunks.push(Chunk {
+            source: ChunkSource::Resources,
+            name: ".rsrc",
+            size: t.size(),
+            align: 8,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            rva: 0,
+            file_off: 0,
+        });
+    }
+
     // 2. Group chunks into output sections.
     let mut merges = lk.merges.clone();
     for (from, to) in [
@@ -531,6 +561,7 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         thunks_chunk,
         exports,
         edata_chunk,
+        resources,
         headers_size,
         image_size: rva,
         file_size: file_off,

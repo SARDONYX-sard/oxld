@@ -1,0 +1,12 @@
+// Resources of every kind of key: ordinal and named types and names, two
+// languages for one resource, and a string table.
+STRINGTABLE
+BEGIN
+  1 "hello"
+  2 "world"
+END
+MYDATA RCDATA { "abc\0" }
+7 RCDATA { "seven\0" }
+CUSTOM NAMED { "xyz\0" }
+LANGUAGE 0x11, 0x1
+7 RCDATA { "nana\0" }

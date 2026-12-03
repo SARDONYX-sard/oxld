@@ -490,6 +490,12 @@ fn write_into(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Resu
                     }
                     Ok(())
                 }
+                ChunkSource::Resources => {
+                    if let Some(t) = &layout.resources {
+                        t.write(out, c.rva);
+                    }
+                    Ok(())
+                }
                 ChunkSource::Common(_) => Ok(()),
             }
         })?;
@@ -676,6 +682,11 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
         // wrapping: in-image offsets (< 2 GiB).
         dirs[dir::IMPORT] = (rva.wrapping_add(t.idt_off), t.idt_size);
         dirs[dir::IAT] = (rva.wrapping_add(t.iat_off), t.iat_size);
+    }
+    // Resources: the whole `.rsrc` output section, whether built by oxld from
+    // `.res` files or taken from objects made by cvtres.exe.
+    if let Some(s) = layout.sections.iter().find(|s| s.name == ".rsrc") {
+        dirs[dir::RESOURCE] = (s.rva, s.virtual_size);
     }
     if let Some(s) = layout.sections.iter().find(|s| s.name == ".pdata") {
         dirs[dir::EXCEPTION] = (s.rva, s.virtual_size);

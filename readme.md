@@ -4,7 +4,7 @@ Oxidize + ld = **oxld**: a fast, `link.exe`-compatible PE/COFF linker written in
 
 > Status: early. x64 executables and DLLs (C, C++ with exceptions/iostream,
 > static or dynamic CRT; Rust binaries, `cdylib`s and proc-macros through
-> cargo) link and run. PDB debug info, resources, LTO, `/OPT:ICF` and non-x64
+> cargo) link and run. PDB debug info, LTO, `/OPT:ICF` and non-x64
 > targets are not implemented yet.
 
 ## Usage
@@ -30,10 +30,10 @@ oxld accepts the same command line as MSVC `link.exe`:
 
 | Area | Supported |
 | --- | --- |
-| Inputs | COFF objects (incl. `/bigobj`), static libraries, import libraries (short import format), `.drectve` directives |
+| Inputs | COFF objects (incl. `/bigobj`), static libraries, import libraries (short import format), compiled resources (`.res`, detected by content), `.def` files, `.drectve` directives |
 | Symbols | lazy archive loading, COMDAT (any/nodup/associative), weak externals, `/ALTERNATENAME`, `/INCLUDE`, common symbols, `/FAILIFMISMATCH` |
-| Output | x64 PE32+ EXE and DLL, exports (`.edata`, forwarders, ordinals) and import libraries (`/IMPLIB`), imports (`.idata` + thunks), base relocations (ASLR), TLS and load-config directories, sorted `.pdata`, `/OPT:REF` removal of unreferenced COMDATs (on by default, like link.exe) |
-| Options | `/OUT /ENTRY /NOENTRY /DLL /EXPORT /DEF /IMPLIB /NOIMPLIB /SUBSYSTEM /MACHINE /BASE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /LARGEADDRESSAWARE /FIXED /TSAWARE /STACK /HEAP /LIBPATH /DEFAULTLIB /NODEFAULTLIB /INCLUDE /ALTERNATENAME /MERGE /OPT:REF|NOREF /DEBUG (PDB not written yet) /FORCE /VERBOSE /TIME /Brepro`; unknown options warn (`LNK4044`) and are ignored |
+| Output | x64 PE32+ EXE and DLL, exports (`.edata`, forwarders, ordinals) and import libraries (`/IMPLIB`), imports (`.idata` + thunks), base relocations (ASLR), TLS and load-config directories, sorted `.pdata`, resources (`.rsrc`, identical to link.exe's) and application manifests, `/OPT:REF` removal of unreferenced COMDATs (on by default, like link.exe) |
+| Options | `/OUT /ENTRY /NOENTRY /DLL /EXPORT /DEF /IMPLIB /NOIMPLIB /MANIFEST[:EMBED] /MANIFESTUAC /MANIFESTDEPENDENCY /MANIFESTFILE /SUBSYSTEM /MACHINE /BASE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /LARGEADDRESSAWARE /FIXED /TSAWARE /STACK /HEAP /LIBPATH /DEFAULTLIB /NODEFAULTLIB /INCLUDE /ALTERNATENAME /MERGE /OPT:REF|NOREF /DEBUG (PDB not written yet) /FORCE /VERBOSE /TIME /Brepro`; unknown options warn (`LNK4044`) and are ignored |
 
 ## GitHub Action
 

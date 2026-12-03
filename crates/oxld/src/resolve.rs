@@ -136,6 +136,12 @@ pub struct Linker {
     export_requests: Vec<(ExportSpec, ExportSource, SymId)>,
     /// Final export list, sorted by name with ordinals assigned.
     pub exports: Vec<Export>,
+    /// Resources from `.res` inputs, with the file each came from.
+    pub resources: Vec<(String, oxld_coff::res::ResEntry<'static>)>,
+    /// `/MANIFESTDEPENDENCY` values from the command line and directives, deduplicated.
+    pub manifest_dependencies: Vec<String>,
+    /// The `.rsrc` contents, built after resolution (see `main`), taken by layout.
+    pub resource_table: Option<crate::resources::ResourceTable>,
 }
 
 /// Memory-maps a file and leaks the mapping (see [`leak`] for why).
@@ -183,6 +189,9 @@ impl Linker {
             errors: Vec::new(),
             export_requests: Vec::new(),
             exports: Vec::new(),
+            resources: Vec::new(),
+            manifest_dependencies: Vec::new(),
+            resource_table: None,
         }
     }
 
@@ -211,6 +220,11 @@ impl Linker {
                 self.merge_object(*p)
             }
             Loaded::Import { display, imp } => self.merge_import(&display, imp),
+            Loaded::Resources { display, entries } => {
+                self.resources
+                    .extend(entries.into_iter().map(|e| (display.clone(), e)));
+                Ok(())
+            }
         }
     }
 
@@ -548,6 +562,9 @@ impl Linker {
         for spec in d.exports {
             self.add_export(spec, ExportSource::Directive);
         }
+        for dep in d.manifest_dependencies {
+            self.add_manifest_dependency(dep);
+        }
         for (key, value) in d.fail_if_mismatch {
             match self.fail_if_mismatch.get(&key) {
                 Some((v, first)) if *v != value => bail!(
@@ -577,6 +594,32 @@ impl Linker {
             id
         };
         self.export_requests.push((spec, source, sym));
+    }
+
+    fn add_manifest_dependency(&mut self, dep: String) {
+        if !self.manifest_dependencies.contains(&dep) {
+            self.manifest_dependencies.push(dep);
+        }
+    }
+
+    /// Generates the manifest (if requested) and builds the `.rsrc` contents
+    /// from all resources. `out` is the output path (for the side-by-side manifest).
+    pub fn build_resources(&mut self, out: &Path) -> Result<()> {
+        for dep in std::mem::take(&mut self.config.manifest_dependencies) {
+            self.add_manifest_dependency(dep);
+        }
+        let mut entries = std::mem::take(&mut self.resources);
+        if let Some(xml) =
+            crate::resources::manifest(&self.config, &self.manifest_dependencies, out)?
+        {
+            let xml = leak(xml);
+            entries.push((
+                "<manifest>".into(),
+                crate::resources::manifest_entry(&self.config, xml),
+            ));
+        }
+        self.resource_table = crate::resources::ResourceTable::build(&entries)?;
+        Ok(())
     }
 
     /// Deduplicates and sorts the exports and assigns ordinals; call after [`Linker::resolve`].
@@ -829,6 +872,11 @@ enum Loaded {
         display: String,
         imp: ImportObject<'static>,
     },
+    /// A compiled resource file (`.res`), whatever its extension.
+    Resources {
+        display: String,
+        entries: Vec<oxld_coff::res::ResEntry<'static>>,
+    },
 }
 
 /// Reads and parses one command-line input (no shared state: runs in parallel).
@@ -858,16 +906,10 @@ fn load_input(lib_dirs: &[PathBuf], path: &Path) -> Result<Loaded> {
             .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
         return Ok(Loaded::Import { display, imp });
     }
-    let ext_is = |x: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(x));
-    if ext_is("res") {
-        bail!(display, 1107, "resource files (.res) are not supported yet");
-    }
-    if ext_is("def") {
-        bail!(
-            display,
-            1107,
-            "module-definition files (.def) are not supported yet"
-        );
+    if oxld_coff::res::is_res(data) {
+        let entries = oxld_coff::res::parse(data)
+            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+        return Ok(Loaded::Resources { display, entries });
     }
     Ok(Loaded::Object(Box::new(parse_object(display, data)?)))
 }
