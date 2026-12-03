@@ -21,6 +21,7 @@ mod config;
 mod error;
 mod exports;
 mod gc;
+mod icf;
 mod ids;
 mod imports;
 mod layout;
@@ -121,6 +122,10 @@ fn run(args: Vec<String>) -> Result<()> {
     if lk.config.gc_sections() {
         referenced = gc::mark_live(&mut lk)?;
         t.phase("gc");
+    }
+    if lk.config.icf() {
+        icf::fold(&mut lk)?;
+        t.phase("icf");
     }
 
     // The output name is needed before layout: the export table records it.

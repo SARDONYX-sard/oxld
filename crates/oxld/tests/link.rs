@@ -205,6 +205,85 @@ fn comdat_any_is_deduplicated() {
     );
 }
 
+/// `/OPT:ICF` (the default without `/DEBUG`) folds identical COMDAT code and
+/// read-only data, also when the copies call further identical functions
+/// (`f1 -> g1`, `f2 -> g2`); writable data stays distinct.
+#[test]
+fn opt_icf_folds_identical_comdats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+        0xe8, 0, 0, 0, 0, // call f1
+        0x89, 0xc1, // mov ecx, eax
+        0xe8, 0, 0, 0, 0, // call f2
+        0x01, 0xc8, // add eax, ecx
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 40
+        0xc3, // ret
+    ];
+    let s = b.add_section(".text", TEXT, &code);
+    b.add_symbol("start", 0, s as i32, sym_class::EXTERNAL);
+    let comdat = |b: &mut ObjectBuilder, name: &str, chars: u32, data: &[u8]| {
+        let sec = b.add_section(name, chars | IMAGE_SCN_LNK_COMDAT, data);
+        b.add_section_symbol(sec, comdat_select::ANY, 0);
+        sec
+    };
+    // g1, g2: mov eax, 21; ret   (identical)
+    let mut g = Vec::new();
+    for name in ["g1", "g2"] {
+        let sec = comdat(&mut b, ".text$mn", TEXT, &[0xb8, 21, 0, 0, 0, 0xc3]);
+        g.push(b.add_symbol(name, 0, sec as i32, sym_class::EXTERNAL));
+    }
+    // f1: jmp g1, f2: jmp g2   (identical once g1 and g2 are)
+    let mut f = Vec::new();
+    for (name, target) in [("f1", g[0]), ("f2", g[1])] {
+        let sec = comdat(&mut b, ".text$mn", TEXT, &[0xe9, 0, 0, 0, 0]);
+        b.add_reloc(sec, 1, target, amd64::REL32);
+        f.push(b.add_symbol(name, 0, sec as i32, sym_class::EXTERNAL));
+    }
+    b.add_reloc(s, 5, f[0], amd64::REL32);
+    b.add_reloc(s, 12, f[1], amd64::REL32);
+    // Read-only and writable data pairs, kept alive by pointers in `.data`.
+    let rdata = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | 0x0040_0000;
+    let ptrs = b.add_section(".data", DATA, &[0; 32]);
+    for (i, (name, chars, bytes)) in [
+        ("r1", rdata, b"ROSTRING"),
+        ("r2", rdata, b"ROSTRING"),
+        ("w1", DATA, b"RWSTRING"),
+        ("w2", DATA, b"RWSTRING"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sec = comdat(&mut b, ".rdata", chars, bytes);
+        let sym = b.add_symbol(name, 0, sec as i32, sym_class::EXTERNAL);
+        b.add_reloc(ptrs, (i * 8) as u32, sym, amd64::ADDR64);
+    }
+    write(dir.path(), "icf.obj", &b.build());
+
+    let count =
+        |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).filter(|w| *w == needle).count();
+    for (opt, copies) in [(None, 1), (Some("/OPT:NOICF"), 2), (Some("/OPT:ICF"), 1)] {
+        let mut args = vec!["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "icf.obj"];
+        args.extend(opt);
+        link_ok(dir.path(), &args);
+        let exe = dir.path().join("icf.exe");
+        assert_eq!(run(&exe).status.code(), Some(42), "{opt:?}");
+        let bytes = std::fs::read(&exe).unwrap();
+        assert_eq!(
+            count(&bytes, &[0xb8, 21, 0, 0, 0, 0xc3]),
+            copies,
+            "g1/g2, {opt:?}"
+        );
+        assert_eq!(
+            count(&bytes, b"ROSTRING"),
+            copies,
+            "read-only data, {opt:?}"
+        );
+        assert_eq!(count(&bytes, b"RWSTRING"), 2, "writable data, {opt:?}");
+    }
+}
+
 /// `/OPT:REF` (the default without `/DEBUG`) drops COMDAT sections nothing
 /// reaches, together with their ASSOCIATIVE children, and imports only they used.
 /// `/OPT:NOREF` keeps everything.

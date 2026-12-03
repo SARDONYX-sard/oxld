@@ -352,6 +352,16 @@ pub struct Config {
     /// - Range: default is REF, unless `/DEBUG` is given (then NOREF).
     /// - e.g. an unused `std::vector<int>::push_back` instantiation is dropped.
     pub opt_ref: Option<bool>,
+
+    /// `/OPT:ICF[=iterations]` / `/OPT:NOICF` (explicit choice; `None` = not given)
+    ///
+    /// - Meaning: identical COMDAT folding: keep one copy of functions and
+    ///   read-only data that are byte-for-byte identical (see [`crate::icf`]).
+    /// - Range: default is ICF, unless `/DEBUG` is given (then NOICF), like
+    ///   link.exe. The iteration count is accepted and ignored (oxld always
+    ///   iterates to a fixed point).
+    /// - e.g. `Vec<u32>::len` and `Vec<i32>::len` share one function body.
+    pub opt_icf: Option<bool>,
 }
 
 impl Default for Config {
@@ -399,6 +409,7 @@ impl Default for Config {
             pdb: None,
             pdb_alt_path: None,
             opt_ref: None,
+            opt_icf: None,
         }
     }
 }
@@ -683,16 +694,17 @@ impl Config {
                 | "editandcontinue"
                 | "pdbstripped" => {}
                 "debug" => c.debug = value.is_none_or(|v| !v.eq_ignore_ascii_case("none")),
-                // `/OPT:REF,ICF=2,LBR`: a comma-separated list. ICF (folding of
-                // identical functions) and LBR (ARM branch islands) are accepted
-                // but not implemented: they only affect size, not behavior.
+                // `/OPT:REF,ICF=2,LBR`: a comma-separated list. LBR (ARM branch
+                // islands) is accepted and ignored (x64 only).
                 "opt" => {
                     for o in req()?.split(',') {
                         let o = o.trim().to_ascii_lowercase();
                         match o.split('=').next().unwrap_or("") {
                             "ref" => c.opt_ref = Some(true),
                             "noref" => c.opt_ref = Some(false),
-                            "icf" | "noicf" | "lbr" | "nolbr" => {}
+                            "icf" => c.opt_icf = Some(true),
+                            "noicf" => c.opt_icf = Some(false),
+                            "lbr" | "nolbr" => {}
                             _ => warn(
                                 "LINK",
                                 4044,
@@ -714,6 +726,11 @@ impl Config {
     /// Whether `/OPT:REF` garbage collection runs (explicit choice, else `!debug`).
     pub fn gc_sections(&self) -> bool {
         self.opt_ref.unwrap_or(!self.debug)
+    }
+
+    /// Whether `/OPT:ICF` folding runs (explicit choice, else `!debug`).
+    pub fn icf(&self) -> bool {
+        self.opt_icf.unwrap_or(!self.debug)
     }
 
     /// Whether `lib` (any spelling) was excluded with `/NODEFAULTLIB`.
@@ -814,6 +831,15 @@ mod tests {
             "explicit REF wins"
         );
         assert!(!gc(&["a.obj", "/opt:noref"]));
+
+        let icf = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            Config::parse(&args).unwrap().icf()
+        };
+        assert!(icf(&["a.obj"]), "ICF by default");
+        assert!(!icf(&["a.obj", "/DEBUG"]));
+        assert!(icf(&["a.obj", "/DEBUG", "/OPT:REF,ICF=3"]));
+        assert!(!icf(&["a.obj", "/OPT:NOICF"]));
     }
 
     #[test]

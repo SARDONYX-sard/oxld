@@ -368,6 +368,12 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
             });
         }
     }
+    // Sections folded by /OPT:ICF share the chunk of the copy that was kept,
+    // so their symbols get its address.
+    for &((f, s), (kf, ks)) in &lk.icf_folds {
+        let chunk = lk.files[kf].sections[ks as usize].chunk;
+        lk.files[f].sections[s as usize].chunk = chunk;
+    }
     for id in lk.symtab.syms.indices() {
         let sym = lk.symtab.get(id);
         if let SymKind::Common { size, .. } = sym.kind {

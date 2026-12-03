@@ -142,6 +142,10 @@ pub struct Linker {
     pub manifest_dependencies: Vec<String>,
     /// The `.rsrc` contents, built after resolution (see `main`), taken by layout.
     pub resource_table: Option<crate::resources::ResourceTable>,
+    /// `/OPT:ICF` result: (folded section, section that replaces it), as
+    /// (file, 0-based section index). Layout gives the folded section the
+    /// replacement's address.
+    pub icf_folds: Vec<((FileId, u32), (FileId, u32))>,
 }
 
 /// Memory-maps a file and leaks the mapping (see [`leak`] for why).
@@ -192,6 +196,7 @@ impl Linker {
             resources: Vec::new(),
             manifest_dependencies: Vec::new(),
             resource_table: None,
+            icf_folds: Vec::new(),
         }
     }
 

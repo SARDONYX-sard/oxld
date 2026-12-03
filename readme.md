@@ -6,7 +6,7 @@ Oxidize + ld = **oxld**: a fast, `link.exe`-compatible PE/COFF linker written in
 > static or dynamic CRT; Rust binaries, `cdylib`s and proc-macros through
 > cargo) link and run. `/DEBUG` writes a PDB with functions, variables,
 > line tables, inline sites and merged type information (`/Z7`-style
-> objects; `/Zi` type servers are not read). LTO, `/OPT:ICF` and non-x64
+> objects; `/Zi` type servers are not read). LTO and non-x64
 > targets are not implemented yet.
 
 ## Usage
@@ -34,8 +34,8 @@ oxld accepts the same command line as MSVC `link.exe`:
 | --- | --- |
 | Inputs | COFF objects (incl. `/bigobj`), static libraries, import libraries (short import format), compiled resources (`.res`, detected by content), `.def` files, `.drectve` directives |
 | Symbols | lazy archive loading, COMDAT (any/nodup/associative), weak externals, `/ALTERNATENAME`, `/INCLUDE`, common symbols, `/FAILIFMISMATCH` |
-| Output | x64 PE32+ EXE and DLL, exports (`.edata`, forwarders, ordinals) and import libraries (`/IMPLIB`), imports (`.idata` + thunks), base relocations (ASLR), TLS and load-config directories, sorted `.pdata`, resources (`.rsrc`, identical to link.exe's) and application manifests, `/OPT:REF` removal of unreferenced COMDATs (on by default, like link.exe), PDB debug info (symbols, publics, line tables, TPI/IPI type merging) |
-| Options | `/OUT /ENTRY /NOENTRY /DLL /EXPORT /DEF /IMPLIB /NOIMPLIB /MANIFEST[:EMBED] /MANIFESTUAC /MANIFESTDEPENDENCY /MANIFESTFILE /SUBSYSTEM /MACHINE /BASE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /LARGEADDRESSAWARE /FIXED /TSAWARE /STACK /HEAP /LIBPATH /DEFAULTLIB /NODEFAULTLIB /INCLUDE /ALTERNATENAME /MERGE /OPT:REF|NOREF /DEBUG /PDB /PDBALTPATH /FORCE /VERBOSE /TIME /Brepro`; unknown options warn (`LNK4044`) and are ignored |
+| Output | x64 PE32+ EXE and DLL, exports (`.edata`, forwarders, ordinals) and import libraries (`/IMPLIB`), imports (`.idata` + thunks), base relocations (ASLR), TLS and load-config directories, sorted `.pdata`, resources (`.rsrc`, identical to link.exe's) and application manifests, `/OPT:REF` removal of unreferenced COMDATs and `/OPT:ICF` folding of identical code and read-only data (both on by default without `/DEBUG`, like link.exe), PDB debug info (symbols, publics, line tables, TPI/IPI type merging) |
+| Options | `/OUT /ENTRY /NOENTRY /DLL /EXPORT /DEF /IMPLIB /NOIMPLIB /MANIFEST[:EMBED] /MANIFESTUAC /MANIFESTDEPENDENCY /MANIFESTFILE /SUBSYSTEM /MACHINE /BASE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /LARGEADDRESSAWARE /FIXED /TSAWARE /STACK /HEAP /LIBPATH /DEFAULTLIB /NODEFAULTLIB /INCLUDE /ALTERNATENAME /MERGE /OPT:REF|NOREF|ICF|NOICF /DEBUG /PDB /PDBALTPATH /FORCE /VERBOSE /TIME /Brepro`; unknown options warn (`LNK4044`) and are ignored |
 
 ## GitHub Action
 
