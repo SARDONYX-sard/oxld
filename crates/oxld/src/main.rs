@@ -19,6 +19,7 @@
 mod cmdline;
 mod config;
 mod error;
+mod gc;
 mod ids;
 mod imports;
 mod layout;
@@ -107,8 +108,14 @@ fn run(args: Vec<String>) -> Result<()> {
     }
     t.phase("resolve");
 
-    let referenced = layout::scan_references(&mut lk)?;
+    // Reports undefined symbols over everything that was loaded (like link.exe,
+    // also from code that /OPT:REF removes below).
+    let mut referenced = layout::scan_references(&mut lk)?;
     t.phase("scan");
+    if lk.config.gc_sections() {
+        referenced = gc::mark_live(&mut lk)?;
+        t.phase("gc");
+    }
 
     let mut layout = layout::layout(&mut lk, &referenced)?;
     t.phase("layout");

@@ -247,6 +247,24 @@ pub struct Config {
     /// - Meaning: make the output byte-for-byte reproducible.
     /// - Action: `TimeDateStamp` = 0 instead of the current time.
     pub brepro: bool,
+
+    /// `/DEBUG[:FULL|:FASTLINK|:NONE]`
+    ///
+    /// - Meaning: produce debug info (a `.pdb` file).
+    /// - Action: oxld does not write PDBs yet; the option only changes the
+    ///   `/OPT` default (see [`Config::opt_ref`]), like link.exe.
+    /// - Range: flag. Default off. `/DEBUG:NONE` turns it off again.
+    pub debug: bool,
+
+    /// `/OPT:REF` / `/OPT:NOREF` (explicit choice; `None` = not given)
+    ///
+    /// - Meaning: remove functions and data that nothing references.
+    /// - Action: COMDAT sections (each inline function / `/Gy` function gets
+    ///   one) are kept only if reachable through relocations from a root
+    ///   (entry point, `/INCLUDE`, every non-COMDAT section).
+    /// - Range: default is REF, unless `/DEBUG` is given (then NOREF).
+    /// - e.g. an unused `std::vector<int>::push_back` instantiation is dropped.
+    pub opt_ref: Option<bool>,
 }
 
 impl Default for Config {
@@ -279,6 +297,8 @@ impl Default for Config {
             verbose: false,
             time: false,
             brepro: false,
+            debug: false,
+            opt_ref: None,
         }
     }
 }
@@ -463,7 +483,6 @@ impl Config {
                 | "tlbid"
                 | "pdb"
                 | "pdbaltpath"
-                | "opt"
                 | "ltcg"
                 | "debugtype"
                 | "natvis"
@@ -487,13 +506,23 @@ impl Config {
                 | "throwingnew"
                 | "editandcontinue"
                 | "pdbstripped" => {}
-                "debug" => {
-                    if value.is_none_or(|v| !v.eq_ignore_ascii_case("none")) {
-                        warn(
-                            "LINK",
-                            4044,
-                            "/DEBUG is not supported yet; no PDB will be produced",
-                        );
+                "debug" => c.debug = value.is_none_or(|v| !v.eq_ignore_ascii_case("none")),
+                // `/OPT:REF,ICF=2,LBR`: a comma-separated list. ICF (folding of
+                // identical functions) and LBR (ARM branch islands) are accepted
+                // but not implemented: they only affect size, not behavior.
+                "opt" => {
+                    for o in req()?.split(',') {
+                        let o = o.trim().to_ascii_lowercase();
+                        match o.split('=').next().unwrap_or("") {
+                            "ref" => c.opt_ref = Some(true),
+                            "noref" => c.opt_ref = Some(false),
+                            "icf" | "noicf" | "lbr" | "nolbr" => {}
+                            _ => warn(
+                                "LINK",
+                                4044,
+                                format!("unrecognized option '/OPT:{o}'; ignored"),
+                            ),
+                        }
                     }
                 }
                 _ => warn(
@@ -504,6 +533,11 @@ impl Config {
             }
         }
         Ok(c)
+    }
+
+    /// Whether `/OPT:REF` garbage collection runs (explicit choice, else `!debug`).
+    pub fn gc_sections(&self) -> bool {
+        self.opt_ref.unwrap_or(!self.debug)
     }
 
     /// Whether `lib` (any spelling) was excluded with `/NODEFAULTLIB`.
@@ -583,6 +617,22 @@ mod tests {
         assert_eq!(normalize_lib_name("LIBCMT"), "libcmt.lib");
         assert_eq!(normalize_lib_name("C:\\x\\Kernel32.Lib"), "kernel32.lib");
         assert_eq!(parse_int("0x140000000"), Some(0x1_4000_0000));
+    }
+
+    #[test]
+    fn opt_ref_default_depends_on_debug() {
+        let gc = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            Config::parse(&args).unwrap().gc_sections()
+        };
+        assert!(gc(&["a.obj"]), "REF by default");
+        assert!(!gc(&["a.obj", "/DEBUG"]), "NOREF with /DEBUG");
+        assert!(gc(&["a.obj", "/DEBUG:NONE"]));
+        assert!(
+            gc(&["a.obj", "/DEBUG", "/OPT:REF,ICF"]),
+            "explicit REF wins"
+        );
+        assert!(!gc(&["a.obj", "/opt:noref"]));
     }
 
     #[test]

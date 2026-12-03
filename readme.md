@@ -31,8 +31,8 @@ oxld accepts the same command line as MSVC `link.exe`:
 | --- | --- |
 | Inputs | COFF objects (incl. `/bigobj`), static libraries, import libraries (short import format), `.drectve` directives |
 | Symbols | lazy archive loading, COMDAT (any/nodup/associative), weak externals, `/ALTERNATENAME`, `/INCLUDE`, common symbols, `/FAILIFMISMATCH` |
-| Output | x64 PE32+ EXE, imports (`.idata` + thunks), base relocations (ASLR), TLS and load-config directories, sorted `.pdata` |
-| Options | `/OUT /ENTRY /SUBSYSTEM /MACHINE /BASE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /LARGEADDRESSAWARE /FIXED /TSAWARE /STACK /HEAP /LIBPATH /DEFAULTLIB /NODEFAULTLIB /INCLUDE /ALTERNATENAME /MERGE /FORCE /VERBOSE /TIME /Brepro`; unknown options warn (`LNK4044`) and are ignored |
+| Output | x64 PE32+ EXE, imports (`.idata` + thunks), base relocations (ASLR), TLS and load-config directories, sorted `.pdata`, `/OPT:REF` removal of unreferenced COMDATs (on by default, like link.exe) |
+| Options | `/OUT /ENTRY /SUBSYSTEM /MACHINE /BASE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /LARGEADDRESSAWARE /FIXED /TSAWARE /STACK /HEAP /LIBPATH /DEFAULTLIB /NODEFAULTLIB /INCLUDE /ALTERNATENAME /MERGE /OPT:REF|NOREF /DEBUG (PDB not written yet) /FORCE /VERBOSE /TIME /Brepro`; unknown options warn (`LNK4044`) and are ignored |
 
 ## GitHub Action
 

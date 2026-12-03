@@ -36,10 +36,21 @@ pub struct InputSection {
     pub size: u32,
     pub characteristics: u32,
     pub align: u32,
-    /// `false` if discarded (e.g. a duplicate COMDAT or `.drectve`).
+    /// `false` if discarded (e.g. a duplicate COMDAT, `.drectve`, or unreferenced with `/OPT:REF`).
     pub live: bool,
+    /// For an ASSOCIATIVE COMDAT: 0-based index of the section it belongs to
+    /// (it lives and dies with that section), otherwise `u32::MAX`.
+    /// e.g. the `.pdata` of an inline function points at the function's `.text$mn`.
+    pub assoc_parent: u32,
     /// Chunk assigned by layout, or `ChunkId::NONE`.
     pub chunk: ChunkId,
+}
+
+impl InputSection {
+    /// Whether this is a COMDAT section (subject to `/OPT:REF` garbage collection).
+    pub fn is_comdat(&self) -> bool {
+        self.characteristics & IMAGE_SCN_LNK_COMDAT != 0
+    }
 }
 
 /// How a symbol-table index of an object file resolves.
@@ -643,6 +654,16 @@ impl Linker {
             self.roots.push(id);
             self.reference(id);
         }
+        // link.exe loads the load-configuration structure from a library on its
+        // own if one provides it (e.g. `loadcfg.obj` in the CRT), even when no
+        // object references it: the loader reads it from the data directory,
+        // and security features such as /GS and CFG depend on it.
+        // Unlike `/INCLUDE`, a missing `_load_config_used` is not an error.
+        let (id, _) = self.symtab.intern("_load_config_used");
+        if matches!(self.symtab.get(id).kind, SymKind::Lazy { .. }) {
+            self.roots.push(id);
+            self.reference(id);
+        }
         Ok(())
     }
 
@@ -891,6 +912,7 @@ pub(crate) fn parse_object(name: String, data: &'static [u8]) -> Result<ParsedOb
             characteristics: h.characteristics,
             align: section_alignment(h.characteristics),
             live: !discard,
+            assoc_parent: u32::MAX,
             chunk: ChunkId::NONE,
         });
     }
@@ -923,6 +945,19 @@ pub(crate) fn parse_object(name: String, data: &'static [u8]) -> Result<ParsedOb
             }
         } else if selection[sec] != 0 && leader[sec] == u32::MAX {
             leader[sec] = s.index;
+        }
+    }
+
+    for (sec, s) in sections.iter_mut().enumerate() {
+        if selection[sec] == comdat_select::ASSOCIATIVE {
+            // `assoc` is a 1-based, file-derived section number: `checked_sub` rejects 0
+            // and the filter rejects out-of-range values and self-references.
+            if let Some(p) = (assoc[sec] as usize)
+                .checked_sub(1)
+                .filter(|&p| p < nsec && p != sec)
+            {
+                s.assoc_parent = p as u32; // p < nsec, and nsec fits in u32 (COFF limit)
+            }
         }
     }
 
