@@ -1,0 +1,70 @@
+name: Setup oxld
+description: >
+  Download a released oxld (link.exe-compatible linker) binary and put it on PATH.
+  Optionally make it the default linker for Rust MSVC targets.
+author: SARDONYX
+branding:
+  icon: link
+  color: orange
+
+inputs:
+  version:
+    description: Release tag to install (e.g. v0.1.0), or "latest".
+    required: false
+    default: latest
+  target:
+    description: Binary target triple (x86_64-pc-windows-msvc or aarch64-pc-windows-msvc). Defaults to the runner architecture.
+    required: false
+    default: ""
+  use-for-rust:
+    description: If "true", set CARGO_TARGET_<TRIPLE>_LINKER so cargo links with oxld.
+    required: false
+    default: "false"
+  token:
+    description: GitHub token used to download the release (avoids API rate limits).
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  path:
+    description: Absolute path of the installed oxld.exe.
+    value: ${{ steps.install.outputs.path }}
+  version:
+    description: The installed release tag.
+    value: ${{ steps.install.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        OXLD_VERSION: ${{ inputs.version }}
+        OXLD_TARGET: ${{ inputs.target }}
+        OXLD_USE_FOR_RUST: ${{ inputs.use-for-rust }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ($env:RUNNER_OS -ne 'Windows') { throw "oxld binaries are only published for Windows runners" }
+        $target = $env:OXLD_TARGET
+        if (-not $target) {
+          $target = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+        }
+        $repo = 'SARDONYX-sard/oxld'
+        $tag = $env:OXLD_VERSION
+        if ($tag -eq 'latest') { $tag = gh release view --repo $repo --json tagName --jq .tagName }
+        $dir = Join-Path $env:RUNNER_TEMP "oxld-$tag"
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        gh release download $tag --repo $repo --pattern "oxld-$tag-$target.zip" --dir $dir --clobber
+        Expand-Archive -Force (Join-Path $dir "oxld-$tag-$target.zip") $dir
+        $bin = Join-Path $dir "oxld-$tag-$target"
+        $exe = Join-Path $bin 'oxld.exe'
+        if (-not (Test-Path $exe)) { throw "oxld.exe not found in the release archive" }
+        Add-Content -Path $env:GITHUB_PATH -Value $bin
+        if ($env:OXLD_USE_FOR_RUST -eq 'true') {
+          foreach ($t in 'X86_64_PC_WINDOWS_MSVC', 'AARCH64_PC_WINDOWS_MSVC', 'I686_PC_WINDOWS_MSVC') {
+            Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_${t}_LINKER=$exe"
+          }
+        }
+        "path=$exe" >> $env:GITHUB_OUTPUT
+        "version=$tag" >> $env:GITHUB_OUTPUT
