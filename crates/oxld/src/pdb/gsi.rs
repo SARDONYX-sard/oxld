@@ -2,7 +2,7 @@
 
 use super::bytes::Put;
 use super::hash::hash_v1;
-use super::symbols::{S_PUB32, finish_record};
+use super::symbols::{RecordKind, finish_record};
 
 use oxld_coff::consts::IMAGE_SCN_CNT_CODE;
 use rayon::prelude::*;
@@ -178,7 +178,7 @@ pub(super) fn collect_publics(lk: &Linker, layout: &Layout) -> Vec<Public> {
 pub(super) fn public_record(p: &Public) -> Vec<u8> {
     let mut r: Vec<u8> = Vec::new();
     r.u16(0);
-    r.u16(S_PUB32);
+    r.u16(RecordKind::PUB32.as_u16());
     r.u32(p.flags);
     r.u32(p.offset);
     r.u16(p.segment);

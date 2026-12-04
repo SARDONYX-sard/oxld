@@ -3,11 +3,9 @@
 use super::bytes::Put;
 use super::bytes::{cstr_at, len32, rd16, rd32, wr16, wr32};
 use super::modules::{
-    CV_SIGNATURE_C13, DEBUG_S_FILECHKSMS, DEBUG_S_IGNORE, DEBUG_S_INLINEELINES, DEBUG_S_LINES,
-    DEBUG_S_SYMBOLS, Module, contrib_of, find_string_table, module_names,
+    CV_SIGNATURE_C13, Module, SubsectionKind, contrib_of, find_string_table, module_names,
 };
-use super::symbols::sym::*;
-use super::symbols::{closes_scope, finish_record, opens_scope, symbol_type_refs};
+use super::symbols::{RecordKind, closes_scope, finish_record, opens_scope, symbol_type_refs};
 
 use crate::arch::Arch;
 use crate::bail;
@@ -55,7 +53,10 @@ impl ModuleBuilder<'_> {
     /// Adds the records of one `DEBUG_S_SYMBOLS` subsection.
     pub(super) fn add_symbols(&mut self, data: &[u8], strtab: &'static [u8]) {
         let mut off = 0usize;
-        while let (Some(len), Some(kind)) = (rd16(data, off), rd16(data, off.wrapping_add(2))) {
+        while let (Some(len), Some(kind)) = (
+            rd16(data, off),
+            rd16(data, off.wrapping_add(2)).map(RecordKind::from_u16),
+        ) {
             // `off + 2 + len` stays far below usize::MAX (bounded by `data.len()`).
             let end = off.wrapping_add(2).wrapping_add(len as usize);
             let Some(rec) = data.get(off..end).filter(|_| len >= 2) else {
@@ -73,7 +74,9 @@ impl ModuleBuilder<'_> {
                 }
                 continue;
             }
-            if self.types.is_none() && matches!(kind, S_INLINESITE | S_INLINESITE2) {
+            if self.types.is_none()
+                && matches!(kind, RecordKind::INLINESITE | RecordKind::INLINESITE2)
+            {
                 self.skip_depth = 1;
                 continue;
             }
@@ -82,14 +85,14 @@ impl ModuleBuilder<'_> {
             // The `*_ID` forms reference IPI function IDs; the PDB uses the
             // plain forms (as lld and link.exe do).
             let kind = match kind {
-                S_GPROC32_ID => S_GPROC32,
-                S_LPROC32_ID => S_LPROC32,
-                S_LPROC32_DPC_ID => S_LPROC32_DPC,
-                S_PROC_ID_END => S_END,
+                RecordKind::GPROC32_ID => RecordKind::GPROC32,
+                RecordKind::LPROC32_ID => RecordKind::LPROC32,
+                RecordKind::LPROC32_DPC_ID => RecordKind::LPROC32_DPC,
+                RecordKind::PROC_ID_END => RecordKind::END,
                 k => k,
             };
             let mut r = rec.to_vec();
-            wr16(&mut r, 2, kind);
+            wr16(&mut r, 2, kind.as_u16());
             finish_record(&mut r);
             let mut refs = std::mem::take(&mut self.refs);
             refs.clear();
@@ -101,7 +104,10 @@ impl ModuleBuilder<'_> {
                 }
             }
             self.refs = refs;
-            if matches!(id_kind, S_GPROC32_ID | S_LPROC32_ID | S_LPROC32_DPC_ID) {
+            if matches!(
+                id_kind,
+                RecordKind::GPROC32_ID | RecordKind::LPROC32_ID | RecordKind::LPROC32_DPC_ID
+            ) {
                 // The plain form holds the function's *type*: take it from the
                 // LF_FUNC_ID / LF_MFUNC_ID record (u32 at body+4 in both).
                 let id = rd32(&r, 28).unwrap_or(0);
@@ -121,13 +127,18 @@ impl ModuleBuilder<'_> {
             let depth = self.scopes.len();
             match kind {
                 // Global-only records: not in the module stream.
-                S_GDATA32 | S_GTHREAD32 | S_PROCREF | S_LPROCREF if known => {
+                RecordKind::GDATA32
+                | RecordKind::GTHREAD32
+                | RecordKind::PROCREF
+                | RecordKind::LPROCREF
+                    if known =>
+                {
                     self.globals.extend_from_slice(&r);
                     continue;
                 }
                 // File-scope typedefs and constants: globals only (useless
                 // without merged types).
-                S_UDT | S_CONSTANT if depth == 0 => {
+                RecordKind::UDT | RecordKind::CONSTANT if depth == 0 => {
                     if self.types.is_some() {
                         self.globals.extend_from_slice(&r);
                     }
@@ -136,10 +147,10 @@ impl ModuleBuilder<'_> {
                 _ => {}
             }
             if !known {
-                wr16(&mut r, 2, S_SKIP);
+                wr16(&mut r, 2, RecordKind::SKIP.as_u16());
             }
             let pos = self.syms.len();
-            if kind == S_FILESTATIC {
+            if kind == RecordKind::FILESTATIC {
                 // ModFilenameOffset (offset in the module string table) at body+4.
                 let name = cstr_at(strtab, rd32(&r, 8).unwrap_or(0) as usize);
                 self.sym_fixups.push((pos.wrapping_add(8), name));
@@ -148,7 +159,10 @@ impl ModuleBuilder<'_> {
                 let parent = self.scopes.last().copied().unwrap_or(0);
                 wr32(&mut r, 4, parent as u32); // pParent
                 wr32(&mut r, 8, 0); // pEnd, patched at the matching S_END
-                if matches!(kind, S_GPROC32 | S_LPROC32 | S_LPROC32_DPC) {
+                if matches!(
+                    kind,
+                    RecordKind::GPROC32 | RecordKind::LPROC32 | RecordKind::LPROC32_DPC
+                ) {
                     wr32(&mut r, 12, 0); // pNext
                 }
                 self.scopes.push(pos);
@@ -160,16 +174,19 @@ impl ModuleBuilder<'_> {
             if depth == 0 {
                 match kind {
                     // Module-local statics are also findable by name globally.
-                    S_LDATA32 | S_LTHREAD32 => self.globals.extend_from_slice(&r),
+                    RecordKind::LDATA32 | RecordKind::LTHREAD32 => {
+                        self.globals.extend_from_slice(&r)
+                    }
                     // Functions: a reference (module + offset) in the globals.
-                    S_GPROC32 | S_LPROC32 => {
+                    RecordKind::GPROC32 | RecordKind::LPROC32 => {
                         let mut g: Vec<u8> = Vec::new();
                         g.u16(0);
-                        g.u16(if kind == S_GPROC32 {
-                            S_PROCREF
+                        let ref_kind = if kind == RecordKind::GPROC32 {
+                            RecordKind::PROCREF
                         } else {
-                            S_LPROCREF
-                        });
+                            RecordKind::LPROCREF
+                        };
+                        g.u16(ref_kind.as_u16());
                         g.u32(0); // SumName
                         g.u32(pos as u32); // SymOffset in the module stream
                         g.u16(self.modi.wrapping_add(1)); // 1-based module index
@@ -186,8 +203,8 @@ impl ModuleBuilder<'_> {
     }
 
     /// Appends a C13 subsection header + data (padded to 4) to the module.
-    fn push_subsection(&mut self, kind: u32, data: &[u8]) -> usize {
-        self.c13.u32(kind);
+    fn push_subsection(&mut self, kind: SubsectionKind, data: &[u8]) -> usize {
+        self.c13.u32(kind.as_u32());
         self.c13.u32(data.len() as u32); // < section size, which is u32
         let start = self.c13.len();
         self.c13.extend_from_slice(data);
@@ -212,7 +229,7 @@ impl ModuleBuilder<'_> {
                 off = off.saturating_add(4).saturating_add(n.saturating_mul(4));
             }
         }
-        self.push_subsection(DEBUG_S_INLINEELINES, &v);
+        self.push_subsection(SubsectionKind::INLINEELINES, &v);
     }
 
     /// Copies a file checksums subsection, recording each file name so its
@@ -220,7 +237,7 @@ impl ModuleBuilder<'_> {
     /// positions, so line tables referring to them stay valid:
     /// `u32 FileNameOffset, u8 ChecksumSize, u8 Kind, bytes, pad to 4`.
     fn add_checksums(&mut self, data: &[u8], strtab: &'static [u8]) {
-        let start = self.push_subsection(DEBUG_S_FILECHKSMS, data);
+        let start = self.push_subsection(SubsectionKind::FILECHKSMS, data);
         let mut off = 0usize;
         while let Some(name_off) = rd32(data, off) {
             let name = cstr_at(strtab, name_off as usize);
@@ -277,7 +294,7 @@ pub(super) fn build_module<A: Arch>(
 
     // Relocate each section (SECREL/SECTION relocations give the addresses
     // of functions and variables), then split it into subsections.
-    let mut subsections: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut subsections: Vec<(SubsectionKind, Vec<u8>)> = Vec::new();
     for &si in &debug {
         let mut data = f.sections[si].data.to_vec();
         ctx.apply::<A>(fi, si as u32, 0, &mut data)?;
@@ -297,7 +314,8 @@ pub(super) fn build_module<A: Arch>(
                     "corrupt .debug$S subsection at {off:#x}"
                 );
             };
-            if kind & DEBUG_S_IGNORE == 0 {
+            let kind = SubsectionKind::from_u32(kind);
+            if !kind.is_ignored() {
                 subsections.push((kind, body.to_vec()));
             }
             off = start.wrapping_add(len as usize).wrapping_add(3) & !3;
@@ -328,12 +346,12 @@ pub(super) fn build_module<A: Arch>(
     };
     for (kind, body) in &subsections {
         match *kind {
-            DEBUG_S_SYMBOLS => b.add_symbols(body, b.strtab),
-            DEBUG_S_LINES => {
-                b.push_subsection(DEBUG_S_LINES, body);
+            SubsectionKind::SYMBOLS => b.add_symbols(body, b.strtab),
+            SubsectionKind::LINES => {
+                b.push_subsection(SubsectionKind::LINES, body);
             }
-            DEBUG_S_FILECHKSMS => b.add_checksums(body, b.strtab),
-            DEBUG_S_INLINEELINES if b.types.is_some() => b.add_inlinee_lines(body),
+            SubsectionKind::FILECHKSMS => b.add_checksums(body, b.strtab),
+            SubsectionKind::INLINEELINES if b.types.is_some() => b.add_inlinee_lines(body),
             // String table: replaced by /names. Frame data, cross-module
             // imports/exports: not supported (dropped).
             _ => {}

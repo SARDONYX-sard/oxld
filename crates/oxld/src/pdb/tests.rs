@@ -9,10 +9,7 @@ use super::info::{NameTable, bucket_count, named_stream_map};
 use super::module_builder::ModuleBuilder;
 use super::modules::module_names;
 use super::msf::{BLOCK, MSF_MAGIC, is_fpm_block, write_msf};
-use super::symbols::{
-    S_END, S_GDATA32, S_GPROC32, S_GPROC32_ID, S_LOCAL, S_PROC_ID_END, S_PROCREF, S_SKIP,
-    global_name,
-};
+use super::symbols::{RecordKind, global_name};
 use crate::typemerge::TypeStream;
 use std::path::Path;
 
@@ -152,27 +149,27 @@ fn msf_round_trip() {
 fn symbols_scopes_and_globals() {
     // S_GPROC32_ID "f" { S_LOCAL } S_PROC_ID_END, then S_GDATA32 "g".
     let mut data: Vec<u8> = Vec::new();
-    let mut rec = |kind: u16, body: &[u8]| {
+    let mut rec = |kind: RecordKind, body: &[u8]| {
         let mut r: Vec<u8> = Vec::new();
         r.u16((body.len() + 2) as u16);
-        r.u16(kind);
+        r.u16(kind.as_u16());
         r.extend_from_slice(body);
         data.extend(r);
     };
     let mut proc_body = vec![0u8; 35];
     proc_body[24..28].copy_from_slice(&0x1003u32.to_le_bytes()); // func ID
     proc_body.extend(b"f\0");
-    rec(S_GPROC32_ID, &proc_body);
+    rec(RecordKind::GPROC32_ID, &proc_body);
     let mut local = 0x74u32.to_le_bytes().to_vec(); // int: kept
     local.extend([0, 0]);
     local.extend(b"x\0");
-    rec(S_LOCAL, &local);
-    rec(S_PROC_ID_END, &[]);
+    rec(RecordKind::LOCAL, &local);
+    rec(RecordKind::PROC_ID_END, &[]);
     let mut gdata = 0x1004u32.to_le_bytes().to_vec();
     gdata.extend([0; 6]);
     gdata.extend(b"g\0");
-    rec(S_GDATA32, &gdata);
-    rec(0x7777, &[1, 2]); // unknown kind -> S_SKIP
+    rec(RecordKind::GDATA32, &gdata);
+    rec(RecordKind::from_u16(0x7777), &[1, 2]); // unknown kind -> S_SKIP
 
     let mut b = ModuleBuilder {
         modi: 2,
@@ -191,26 +188,30 @@ fn symbols_scopes_and_globals() {
     };
     b.add_symbols(&data, &[]);
     let s = &b.syms;
-    assert_eq!(rd16(s, 6), Some(S_GPROC32));
+    assert_eq!(rd16(s, 6), Some(RecordKind::GPROC32.as_u16()));
     assert_eq!(rd32(s, 4 + 4 + 24), Some(0), "function ID cleared");
     let plen = rd16(s, 4).unwrap() as usize + 2;
     assert_eq!(plen % 4, 0, "records are 4-aligned");
     let local_off = 4 + plen;
-    assert_eq!(rd16(s, local_off + 2), Some(S_LOCAL));
+    assert_eq!(rd16(s, local_off + 2), Some(RecordKind::LOCAL.as_u16()));
     assert_eq!(rd32(s, local_off + 4), Some(0x74), "built-in type kept");
     let end_off = local_off + rd16(s, local_off).unwrap() as usize + 2;
-    assert_eq!(rd16(s, end_off + 2), Some(S_END));
-    assert_eq!(rd32(s, 4 + 8), Some(end_off as u32), "pEnd -> S_END");
+    assert_eq!(rd16(s, end_off + 2), Some(RecordKind::END.as_u16()));
+    assert_eq!(
+        rd32(s, 4 + 8),
+        Some(end_off as u32),
+        "pEnd -> RecordKind::END"
+    );
     let skip_off = end_off + 4;
-    assert_eq!(rd16(s, skip_off + 2), Some(S_SKIP));
+    assert_eq!(rd16(s, skip_off + 2), Some(RecordKind::SKIP.as_u16()));
     // Globals: S_PROCREF for f (module 3, offset 4), then S_GDATA32 g.
     let g = &b.globals;
-    assert_eq!(rd16(g, 2), Some(S_PROCREF));
+    assert_eq!(rd16(g, 2), Some(RecordKind::PROCREF.as_u16()));
     assert_eq!(rd32(g, 8), Some(4));
     assert_eq!(rd16(g, 12), Some(3));
     assert_eq!(global_name(g), b"f");
     let second = rd16(g, 0).unwrap() as usize + 2;
-    assert_eq!(rd16(g, second + 2), Some(S_GDATA32));
+    assert_eq!(rd16(g, second + 2), Some(RecordKind::GDATA32.as_u16()));
     assert_eq!(rd32(g, second + 4), Some(0), "UDT type cleared");
     assert_eq!(global_name(&g[second..]), b"g");
 }

@@ -73,7 +73,7 @@ pub(crate) use debug_dir::DebugDirectory;
 pub(crate) use hash::{content_guid, hash_v1};
 
 use bytes::len32;
-use dbi::{dbi_stream, stream};
+use dbi::{Stream, dbi_stream};
 use gsi::{collect_publics, gsi_hash, public_record, publics_stream};
 use info::{NameTable, info_stream};
 use module_builder::build_module;
@@ -210,31 +210,31 @@ pub fn write<A: Arch>(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()
         dd.age,
         guid,
         &[
-            ("/LinkInfo", u32::from(stream::LINK_INFO)),
-            ("/names", u32::from(stream::NAMES)),
+            ("/LinkInfo", u32::from(Stream::LinkInfo.as_u16())),
+            ("/names", u32::from(Stream::Names.as_u16())),
         ],
         types.ipi.len() > 0,
     );
     for t in [&types.tpi, &types.ipi] {
         len32(t.bytes.len().saturating_add(56))?; // must fit the 32-bit header fields
     }
-    let (tpi, tpi_hash) = types.tpi.serialize(stream::TPI_HASH);
-    let (ipi, ipi_hash) = types.ipi.serialize(stream::IPI_HASH);
+    let (tpi, tpi_hash) = types.tpi.serialize(Stream::TpiHash.as_u16());
+    let (ipi, ipi_hash) = types.ipi.serialize(Stream::IpiHash.as_u16());
 
-    let mut streams: Vec<Vec<u8>> = vec![Vec::new(); stream::FIRST_MODULE as usize];
-    streams[stream::OLD_DIRECTORY as usize] = Vec::new();
-    streams[stream::INFO as usize] = info;
-    streams[stream::TPI as usize] = tpi;
-    streams[stream::DBI as usize] = dbi;
-    streams[stream::IPI as usize] = ipi;
-    streams[stream::LINK_INFO as usize] = Vec::new();
-    streams[stream::NAMES as usize] = names.serialize()?;
-    streams[stream::GLOBALS as usize] = globals;
-    streams[stream::PUBLICS as usize] = publics_s;
-    streams[stream::SYM_RECORDS as usize] = records;
-    streams[stream::SECTION_HEADERS as usize] = section_headers;
-    streams[stream::TPI_HASH as usize] = tpi_hash;
-    streams[stream::IPI_HASH as usize] = ipi_hash;
+    let mut streams: Vec<Vec<u8>> = vec![Vec::new(); Stream::ALL.len()];
+    streams[Stream::OldDirectory.as_usize()] = Vec::new();
+    streams[Stream::Info.as_usize()] = info;
+    streams[Stream::Tpi.as_usize()] = tpi;
+    streams[Stream::Dbi.as_usize()] = dbi;
+    streams[Stream::Ipi.as_usize()] = ipi;
+    streams[Stream::LinkInfo.as_usize()] = Vec::new();
+    streams[Stream::Names.as_usize()] = names.serialize()?;
+    streams[Stream::Globals.as_usize()] = globals;
+    streams[Stream::Publics.as_usize()] = publics_s;
+    streams[Stream::SymRecords.as_usize()] = records;
+    streams[Stream::SectionHeaders.as_usize()] = section_headers;
+    streams[Stream::TpiHash.as_usize()] = tpi_hash;
+    streams[Stream::IpiHash.as_usize()] = ipi_hash;
     streams.extend(modules.into_iter().map(|m| m.stream));
 
     let file = write_msf(&streams)?;

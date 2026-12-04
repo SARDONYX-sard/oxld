@@ -3,20 +3,46 @@
 
 use super::bytes::Put;
 use super::bytes::rd32;
-use super::symbols::{S_COMPILE3, S_ENVBLOCK, S_OBJNAME, S_SECTION, finish_record};
+use super::symbols::{RecordKind, finish_record};
 use std::path::Path;
 
 use crate::ids::ChunkId;
 use crate::layout::Layout;
 
-/// `.debug$S` subsection kinds (`DEBUG_S_SUBSECTION_TYPE`).
-pub(super) const DEBUG_S_SYMBOLS: u32 = 0xF1;
-pub(super) const DEBUG_S_LINES: u32 = 0xF2;
-const DEBUG_S_STRINGTABLE: u32 = 0xF3;
-pub(super) const DEBUG_S_FILECHKSMS: u32 = 0xF4;
-pub(super) const DEBUG_S_INLINEELINES: u32 = 0xF6;
-/// High bit set: the linker must ignore the subsection.
-pub(super) const DEBUG_S_IGNORE: u32 = 0x8000_0000;
+/// A `.debug$S` subsection kind (`DEBUG_S_SUBSECTION_TYPE` in `cvinfo.h`;
+/// the constants drop its `DEBUG_S_` prefix).
+///
+/// A newtype rather than an enum: kinds come from input files, so unknown
+/// ones must stay representable. It compiles to a plain `u32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub(super) struct SubsectionKind(u32);
+
+impl SubsectionKind {
+    pub(super) const SYMBOLS: Self = Self(0xF1);
+    pub(super) const LINES: Self = Self(0xF2);
+    const STRINGTABLE: Self = Self(0xF3);
+    pub(super) const FILECHKSMS: Self = Self(0xF4);
+    pub(super) const INLINEELINES: Self = Self(0xF6);
+    /// High bit set: the linker must ignore the subsection.
+    const IGNORE_BIT: u32 = 0x8000_0000;
+
+    #[inline(always)]
+    pub(super) const fn from_u32(v: u32) -> Self {
+        Self(v)
+    }
+
+    #[inline(always)]
+    pub(super) const fn as_u32(self) -> u32 {
+        self.0
+    }
+
+    /// Whether the producer marked the subsection as one to skip.
+    #[inline(always)]
+    pub(super) const fn is_ignored(self) -> bool {
+        self.0 & Self::IGNORE_BIT != 0
+    }
+}
 /// First u32 of `.debug$S` and of a module stream: CodeView C13 format.
 pub(super) const CV_SIGNATURE_C13: u32 = 4;
 
@@ -95,7 +121,7 @@ pub(super) fn find_string_table(data: &'static [u8]) -> Option<&'static [u8]> {
     while let (Some(kind), Some(len)) = (rd32(data, off), rd32(data, off.wrapping_add(4))) {
         let start = off.wrapping_add(8);
         let body = data.get(start..start.checked_add(len as usize)?)?;
-        if kind == DEBUG_S_STRINGTABLE {
+        if SubsectionKind::from_u32(kind) == SubsectionKind::STRINGTABLE {
             return Some(body);
         }
         off = start.wrapping_add(len as usize).wrapping_add(3) & !3;
@@ -126,10 +152,10 @@ pub(super) fn contrib_of(
 /// output sections), like link.exe's.
 pub(super) fn linker_module(layout: &Layout, pdb_path: &Path) -> Module {
     let mut s: Vec<u8> = CV_SIGNATURE_C13.to_le_bytes().to_vec();
-    let rec = |s: &mut Vec<u8>, kind: u16, body: &[u8]| {
+    let rec = |s: &mut Vec<u8>, kind: RecordKind, body: &[u8]| {
         let mut r: Vec<u8> = Vec::new();
         r.u16(0);
-        r.u16(kind);
+        r.u16(kind.as_u16());
         r.extend_from_slice(body);
         finish_record(&mut r);
         s.extend_from_slice(&r);
@@ -138,7 +164,7 @@ pub(super) fn linker_module(layout: &Layout, pdb_path: &Path) -> Module {
     let mut b: Vec<u8> = Vec::new();
     b.u32(0);
     b.cstr(b"* Linker *");
-    rec(&mut s, S_OBJNAME, &b);
+    rec(&mut s, RecordKind::OBJNAME, &b);
     // S_COMPILE3: Flags (language 7 = linker), Machine 0xD0 (x64),
     // front-end version (4 x u16), back-end version (4 x u16), tool name.
     let mut b: Vec<u8> = Vec::new();
@@ -148,7 +174,7 @@ pub(super) fn linker_module(layout: &Layout, pdb_path: &Path) -> Module {
         b.u16(v);
     }
     b.cstr(concat!("oxld ", env!("CARGO_PKG_VERSION")).as_bytes());
-    rec(&mut s, S_COMPILE3, &b);
+    rec(&mut s, RecordKind::COMPILE3, &b);
     // S_ENVBLOCK: u8 flags, then key/value string pairs, then "".
     let cwd = std::env::current_dir().unwrap_or_default();
     let exe = std::env::current_exe().unwrap_or_default();
@@ -164,7 +190,7 @@ pub(super) fn linker_module(layout: &Layout, pdb_path: &Path) -> Module {
         b.cstr(v.as_bytes());
     }
     b.push(0);
-    rec(&mut s, S_ENVBLOCK, &b);
+    rec(&mut s, RecordKind::ENVBLOCK, &b);
     // S_SECTION per output section: u16 Number, u8 log2(Alignment), u8 0,
     // u32 Rva, u32 Length, u32 Characteristics, Name.
     for (i, sec) in layout.sections.iter().enumerate() {
@@ -176,7 +202,7 @@ pub(super) fn linker_module(layout: &Layout, pdb_path: &Path) -> Module {
         b.u32(sec.virtual_size);
         b.u32(sec.characteristics);
         b.cstr(sec.name.as_bytes());
-        rec(&mut s, S_SECTION, &b);
+        rec(&mut s, RecordKind::SECTION, &b);
     }
     let mut m = Module {
         name: "* Linker *".into(),

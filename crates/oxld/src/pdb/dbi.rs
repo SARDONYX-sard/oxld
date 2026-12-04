@@ -11,22 +11,58 @@ use crate::arch::Arch;
 use crate::error::Result;
 use crate::layout::Layout;
 
-/// Stream indices of this writer (see the module docs).
-pub(super) mod stream {
-    pub const OLD_DIRECTORY: u16 = 0;
-    pub const INFO: u16 = 1;
-    pub const TPI: u16 = 2;
-    pub const DBI: u16 = 3;
-    pub const IPI: u16 = 4;
-    pub const LINK_INFO: u16 = 5;
-    pub const NAMES: u16 = 6;
-    pub const GLOBALS: u16 = 7;
-    pub const PUBLICS: u16 = 8;
-    pub const SYM_RECORDS: u16 = 9;
-    pub const SECTION_HEADERS: u16 = 10;
-    pub const TPI_HASH: u16 = 11;
-    pub const IPI_HASH: u16 = 12;
-    pub const FIRST_MODULE: u16 = 13;
+/// The fixed streams of this writer, by index (see the module docs). Module
+/// streams follow them, from [`Stream::FIRST_MODULE`].
+///
+/// An enum because this writer picks the layout: the set is closed. `as u16`
+/// on a `repr(u16)` enum is free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub(super) enum Stream {
+    OldDirectory = 0,
+    Info = 1,
+    Tpi = 2,
+    Dbi = 3,
+    Ipi = 4,
+    LinkInfo = 5,
+    Names = 6,
+    Globals = 7,
+    Publics = 8,
+    SymRecords = 9,
+    SectionHeaders = 10,
+    TpiHash = 11,
+    IpiHash = 12,
+}
+
+impl Stream {
+    /// Every fixed stream, in index order.
+    pub(super) const ALL: [Self; 13] = [
+        Self::OldDirectory,
+        Self::Info,
+        Self::Tpi,
+        Self::Dbi,
+        Self::Ipi,
+        Self::LinkInfo,
+        Self::Names,
+        Self::Globals,
+        Self::Publics,
+        Self::SymRecords,
+        Self::SectionHeaders,
+        Self::TpiHash,
+        Self::IpiHash,
+    ];
+    /// Index of the first module stream (one per module, in module order).
+    pub(super) const FIRST_MODULE: u16 = Self::ALL.len() as u16;
+
+    #[inline(always)]
+    pub(super) const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    #[inline(always)]
+    pub(super) const fn as_usize(self) -> usize {
+        self as usize
+    }
 }
 
 /// The section map: one 20-byte entry per output section plus a final
@@ -79,7 +115,7 @@ pub(super) fn dbi_stream<A: Arch>(
         mi.u32(0); // Mod (unused)
         m.first_contrib.write(&mut mi);
         mi.u16(0); // Flags
-        mi.u16(stream::FIRST_MODULE.wrapping_add(i as u16)); // ModDiStream
+        mi.u16(Stream::FIRST_MODULE.wrapping_add(i as u16)); // ModDiStream
         mi.u32(m.sym_bytes);
         mi.u32(0); // C11Bytes
         mi.u32(m.c13_bytes);
@@ -136,7 +172,7 @@ pub(super) fn dbi_stream<A: Arch>(
     let mut dbg: Vec<u8> = Vec::new();
     for i in 0..11 {
         dbg.u16(if i == 5 {
-            stream::SECTION_HEADERS
+            Stream::SectionHeaders.as_u16()
         } else {
             0xFFFF
         });
@@ -146,11 +182,11 @@ pub(super) fn dbi_stream<A: Arch>(
     v.u32(0xFFFF_FFFF); // VersionSignature -1
     v.u32(19990903); // VersionHeader V70
     v.u32(age);
-    v.u16(stream::GLOBALS);
+    v.u16(Stream::Globals.as_u16());
     v.u16(0x8E0B); // BuildNumber: new format flag | 14.11
-    v.u16(stream::PUBLICS);
+    v.u16(Stream::Publics.as_u16());
     v.u16(0); // PdbDllVersion
-    v.u16(stream::SYM_RECORDS);
+    v.u16(Stream::SymRecords.as_u16());
     v.u16(0); // PdbDllRbld
     v.u32(len32(mi.len())?);
     v.u32(len32(sc.len())?);
