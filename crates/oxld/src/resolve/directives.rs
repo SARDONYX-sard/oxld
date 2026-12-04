@@ -1,7 +1,9 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Linker directives (`.drectve`) and what they add: exports, default
 //! libraries, alternate names, manifest dependencies, resources.
 
-use super::Linker;
 use std::path::Path;
 
 use crate::bail;
@@ -11,6 +13,8 @@ use crate::error::Result;
 use crate::exports::{ExportSource, ExportSpec};
 use crate::ids::SymId;
 use crate::symtab::leak;
+
+use super::Linker;
 
 impl Linker {
     pub(super) fn apply_directives(&mut self, origin: &str, d: Directives) -> Result<()> {

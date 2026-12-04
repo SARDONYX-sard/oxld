@@ -1,7 +1,8 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Parsing an object file into the linker's view of its sections and
 //! symbols (done in parallel, before merging).
-
-use super::{InputSection, ObjSym};
 
 use oxld_coff::consts::{
     IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_LNK_INFO, IMAGE_SCN_LNK_REMOVE, IMAGE_SYM_ABSOLUTE,
@@ -15,6 +16,8 @@ use crate::err;
 use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{ChunkId, SectionNumber};
+
+use super::{InputSection, ObjSym};
 
 /// An external symbol record, pre-digested for [`Linker::merge_object`].
 pub(super) struct ExtSym {

@@ -1,8 +1,9 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Reading input files: objects, archives (members loaded on demand) and
 //! import libraries.
 
-use super::parse::{ParsedObject, parse_object};
-use super::{ArchiveFile, Linker, read_file};
 use std::path::{Path, PathBuf};
 
 use oxld_coff::archive::{self, Archive};
@@ -16,6 +17,9 @@ use crate::error::Lnk;
 use crate::error::Result;
 use crate::symtab::SymKind;
 use crate::{bail, err};
+
+use super::parse::{ParsedObject, parse_object};
+use super::{ArchiveFile, Linker, read_file};
 
 /// Finds a library file the way link.exe does: as given (relative to the
 /// current directory), then in each of `lib_dirs` (`/LIBPATH` dirs, then `LIB`).

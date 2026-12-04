@@ -1,11 +1,15 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! The debug directory in the image: where the PDB is (CodeView record) and
 //! extended DLL characteristics (CET).
 
-use super::bytes::Put;
-use super::hash::random_guid;
 use std::path::{Path, PathBuf};
 
 use crate::resolve::Linker;
+
+use super::bytes::Put;
+use super::hash::random_guid;
 
 /// `IMAGE_DEBUG_TYPE_CODEVIEW`: the debug directory entry points at a PDB.
 const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;

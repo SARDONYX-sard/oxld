@@ -1,10 +1,8 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! The command line parser: fills a [`Config`] from link.exe options.
 
-use super::values::{
-    normalize_lib_name, parse_codes, parse_int, parse_manifest, parse_manifest_uac, parse_pair,
-    parse_size_pair, parse_subsystem, parse_version, split_option, yes_no,
-};
-use super::{Config, ManifestMode};
 use std::path::PathBuf;
 
 use oxld_coff::consts::Machine;
@@ -13,6 +11,12 @@ use crate::diag::{Diag, WarningsAsErrors};
 use crate::error::Lnk;
 use crate::error::Result;
 use crate::{bail, err};
+
+use super::values::{
+    normalize_lib_name, parse_codes, parse_int, parse_manifest, parse_manifest_uac, parse_pair,
+    parse_size_pair, parse_subsystem, parse_version, split_option, yes_no,
+};
+use super::{Config, ManifestMode};
 
 impl Config {
     /// Parses the fully expanded command line (see [`crate::cmdline::expand_args`]).

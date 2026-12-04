@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! x64 (AMD64): relocations and the import thunk.
 
 use oxld_coff::bytes::put_u32;

@@ -1,15 +1,18 @@
-//! The DBI stream: modules, section contributions and the section map.
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use super::bytes::Put;
-use super::bytes::len32;
-use super::info::NameTable;
-use super::modules::{Module, SectionContrib};
+//! The DBI stream: modules, section contributions and the section map.
 
 use rustc_hash::FxHashMap;
 
 use crate::arch::Arch;
 use crate::error::Result;
 use crate::layout::Layout;
+
+use super::bytes::Put;
+use super::bytes::len32;
+use super::info::NameTable;
+use super::modules::{Module, SectionContrib};
 
 /// The fixed streams of this writer, by index (see the module docs). Module
 /// streams follow them, from [`Stream::FIRST_MODULE`].

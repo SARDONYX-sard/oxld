@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Program database (`.pdb`) writer: debug info for `/DEBUG`.
 //!
 //! # What a PDB is
@@ -68,19 +71,6 @@ mod symbols;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use bytes::{cstr_at, rd16, rd32, wr16, wr32};
-pub(crate) use debug_dir::DebugDirectory;
-pub(crate) use hash::{content_guid, hash_v1};
-
-use bytes::len32;
-use dbi::{Stream, dbi_stream};
-use gsi::{collect_publics, gsi_hash, public_record, publics_stream};
-use info::{NameTable, info_stream};
-use module_builder::build_module;
-use modules::{Module, SectionContrib, contrib_of, linker_module, module_names};
-use msf::write_msf;
-use symbols::global_name;
-
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
@@ -93,6 +83,19 @@ use crate::resolve::Linker;
 use crate::typemerge;
 use crate::writer::{RelocCtx, section_header};
 use crate::{bail, err};
+
+use bytes::len32;
+use dbi::{Stream, dbi_stream};
+use gsi::{collect_publics, gsi_hash, public_record, publics_stream};
+use info::{NameTable, info_stream};
+use module_builder::build_module;
+use modules::{Module, SectionContrib, contrib_of, linker_module, module_names};
+use msf::write_msf;
+use symbols::global_name;
+
+pub(crate) use bytes::{cstr_at, rd16, rd32, wr16, wr32};
+pub(crate) use debug_dir::DebugDirectory;
+pub(crate) use hash::{content_guid, hash_v1};
 
 /// Writes the PDB for a linked image whose debug directory records `guid`.
 pub fn write<A: Arch>(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {

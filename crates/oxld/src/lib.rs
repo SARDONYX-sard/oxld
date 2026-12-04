@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! oxld: a link.exe-compatible PE/COFF linker, usable as a library.
 //!
 //! Linker terms used in the code (RVA, COMDAT, IAT, thunk, CFG, ...) are

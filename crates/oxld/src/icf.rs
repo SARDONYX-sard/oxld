@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! `/OPT:ICF`: identical COMDAT folding.
 //!
 //! # What and why

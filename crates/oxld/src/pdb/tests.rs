@@ -1,4 +1,11 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Tests of the PDB writer.
+
+use std::path::Path;
+
+use crate::typemerge::TypeStream;
 
 use super::bytes::Put;
 use super::bytes::{rd16, rd32};
@@ -10,8 +17,6 @@ use super::module_builder::ModuleBuilder;
 use super::modules::module_names;
 use super::msf::{BLOCK, MSF_MAGIC, is_fpm_block, write_msf};
 use super::symbols::{RecordKind, global_name};
-use crate::typemerge::TypeStream;
-use std::path::Path;
 
 #[test]
 fn hash_v1_matches_llvm() {

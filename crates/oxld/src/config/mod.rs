@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! link.exe options.
 //!
 //! link.exe options are case-insensitive, start with `/` or `-`, and take a value

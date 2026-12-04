@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Numeric constants from the PE/COFF specification.
 //!
 //! Names follow `winnt.h` (minus the `IMAGE_` prefix where unambiguous) so they

@@ -1,8 +1,8 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! The resolve phase as a whole: the work loop, the entry point and
 //! subsystem inference, linker-defined symbols and error reporting.
-
-use super::Linker;
-use super::load::{Loaded, find_lib, load_input};
 
 use oxld_coff::consts::{Machine, Subsystem};
 use rayon::prelude::*;
@@ -13,6 +13,9 @@ use crate::error::Result;
 use crate::exports::ExportSource;
 use crate::symtab::{SymKind, leak};
 use crate::{bail, err};
+
+use super::Linker;
+use super::load::{Loaded, find_lib, load_input};
 
 impl Linker {
     /// Prints the collected non-fatal errors (duplicate symbols), if any,

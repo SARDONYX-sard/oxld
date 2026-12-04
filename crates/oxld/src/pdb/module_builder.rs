@@ -1,11 +1,7 @@
-//! Converts one object's `.debug$S` sections into its module stream.
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use super::bytes::Put;
-use super::bytes::{cstr_at, len32, rd16, rd32, wr16, wr32};
-use super::modules::{
-    CV_SIGNATURE_C13, Module, SubsectionKind, contrib_of, find_string_table, module_names,
-};
-use super::symbols::{RecordKind, closes_scope, finish_record, opens_scope, symbol_type_refs};
+//! Converts one object's `.debug$S` sections into its module stream.
 
 use crate::arch::Arch;
 use crate::bail;
@@ -15,6 +11,13 @@ use crate::ids::Idx;
 use crate::layout::Layout;
 use crate::typemerge::{self, RefKind, TypeMap, TypeStream};
 use crate::writer::RelocCtx;
+
+use super::bytes::Put;
+use super::bytes::{cstr_at, len32, rd16, rd32, wr16, wr32};
+use super::modules::{
+    CV_SIGNATURE_C13, Module, SubsectionKind, contrib_of, find_string_table, module_names,
+};
+use super::symbols::{RecordKind, closes_scope, finish_record, opens_scope, symbol_type_refs};
 
 /// Builder state while converting one module's `.debug$S` sections.
 pub(super) struct ModuleBuilder<'a> {

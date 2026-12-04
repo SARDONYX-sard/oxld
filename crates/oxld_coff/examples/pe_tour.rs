@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! A guided tour of a PE image (`.exe`/`.dll`), byte by byte.
 //!
 //! ```text

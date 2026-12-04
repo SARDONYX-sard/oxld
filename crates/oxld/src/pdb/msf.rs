@@ -1,11 +1,14 @@
-//! The MSF container: streams stored in 4 KiB blocks.
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use super::bytes::Put;
-use super::bytes::len32;
+//! The MSF container: streams stored in 4 KiB blocks.
 
 use crate::error::Lnk;
 use crate::error::Result;
 use crate::{bail, err};
+
+use super::bytes::Put;
+use super::bytes::len32;
 
 /// MSF block size. 4096 is what link.exe/lld use (PDBs up to 4 GiB).
 pub(super) const BLOCK: usize = 4096;

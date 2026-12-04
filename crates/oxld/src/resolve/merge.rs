@@ -1,8 +1,8 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Merging a parsed input into the link: defining and referencing symbols,
 //! imports and the machine type check.
-
-use super::parse::ParsedObject;
-use super::{Import, Linker, ObjFile, ObjSym};
 
 use oxld_coff::consts::{
     IMAGE_SCN_LNK_COMDAT, IMAGE_SYM_ABSOLUTE, Machine, comdat_select, sym_class,
@@ -15,6 +15,9 @@ use crate::error::Result;
 use crate::ids::{SectionNumber, SymId};
 use crate::symtab::{SymKind, leak};
 use crate::{bail, err};
+
+use super::parse::ParsedObject;
+use super::{Import, Linker, ObjFile, ObjSym};
 
 impl Linker {
     /// Marks a symbol as referenced; if it is lazy, schedules its member for loading.

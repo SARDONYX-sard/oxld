@@ -1,12 +1,15 @@
-//! Parsers for option values (numbers, versions, pairs, subsystem, manifest).
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use super::ManifestMode;
+//! Parsers for option values (numbers, versions, pairs, subsystem, manifest).
 
 use oxld_coff::consts::Subsystem;
 
 use crate::error::Lnk;
 use crate::error::Result;
 use crate::{bail, err};
+
+use super::ManifestMode;
 
 /// Splits `/name:value` into `("name" lowercased, Some("value"))`.
 ///

@@ -1,9 +1,12 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! CodeView symbol records: kinds, scopes and the type indices inside them.
+
+use crate::typemerge::{self, RefKind};
 
 use super::bytes::Put;
 use super::bytes::{cstr_at, rd16, rd32, wr16};
-
-use crate::typemerge::{self, RefKind};
 
 /// A CodeView symbol record kind (`SYM_ENUM_e` in `cvinfo.h`; the
 /// constants drop its `S_` prefix: `RecordKind::GPROC32` is `S_GPROC32`).

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Delay-loaded imports (`/DELAYLOAD:x.dll`).
 //!
 //! # What delay loading is

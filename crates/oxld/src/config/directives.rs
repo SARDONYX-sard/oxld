@@ -1,10 +1,13 @@
-//! Linker directives: options embedded in object files (`.drectve`).
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use super::values::{parse_pair, split_option};
+//! Linker directives: options embedded in object files (`.drectve`).
 
 use crate::diag::Diag;
 use crate::error::Lnk;
 use crate::error::Result;
+
+use super::values::{parse_pair, split_option};
 
 /// Effects of one object file's `.drectve` section.
 ///

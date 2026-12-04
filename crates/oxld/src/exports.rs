@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! DLL exports: `/EXPORT`, `.def` files, the export table (`.edata`) and the
 //! import library (`/IMPLIB`).
 //!

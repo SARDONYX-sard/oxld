@@ -1,12 +1,15 @@
-//! The PDB info stream, the named stream map and the `/names` string table.
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use super::bytes::Put;
-use super::bytes::{cstr_at, len32};
-use super::hash::hash_v1;
+//! The PDB info stream, the named stream map and the `/names` string table.
 
 use rustc_hash::FxHashMap;
 
 use crate::error::Result;
+
+use super::bytes::Put;
+use super::bytes::{cstr_at, len32};
+use super::hash::hash_v1;
 
 /// The `/names` stream: every distinct string (mostly source file paths),
 /// referenced from elsewhere by byte offset, plus a hash table to find them.

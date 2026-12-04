@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Diagnostics: errors, warnings and informational messages.
 //!
 //! The linker never prints by itself. Everything it has to say goes to a

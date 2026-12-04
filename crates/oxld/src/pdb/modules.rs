@@ -1,13 +1,17 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Modules (one per object file): their descriptors, section contributions
 //! and the linker's own module.
 
-use super::bytes::Put;
-use super::bytes::rd32;
-use super::symbols::{RecordKind, finish_record};
 use std::path::Path;
 
 use crate::ids::ChunkId;
 use crate::layout::Layout;
+
+use super::bytes::Put;
+use super::bytes::rd32;
+use super::symbols::{RecordKind, finish_record};
 
 /// A `.debug$S` subsection kind (`DEBUG_S_SUBSECTION_TYPE` in `cvinfo.h`;
 /// the constants drop its `DEBUG_S_` prefix).

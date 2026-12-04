@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Round-trip tests: build COFF/archive/import bytes with `builder`, parse them back.
 
 use oxld_coff::archive::{self, Archive};

@@ -1,8 +1,7 @@
-//! Publics and globals: the GSI hash tables and the public symbols.
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use super::bytes::Put;
-use super::hash::hash_v1;
-use super::symbols::{RecordKind, finish_record};
+//! Publics and globals: the GSI hash tables and the public symbols.
 
 use oxld_coff::consts::IMAGE_SCN_CNT_CODE;
 use rayon::prelude::*;
@@ -10,6 +9,10 @@ use rayon::prelude::*;
 use crate::layout::{Addr, Layout};
 use crate::resolve::Linker;
 use crate::symtab::SymKind;
+
+use super::bytes::Put;
+use super::hash::hash_v1;
+use super::symbols::{RecordKind, finish_record};
 
 /// Number of hash buckets of a GSI hash table (`IPHR_HASH`).
 const IPHR_HASH: usize = 4096;

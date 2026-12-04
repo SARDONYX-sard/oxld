@@ -1,7 +1,8 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! LLVM bitcode inputs and running LTO on them.
 
-use super::parse::parse_object;
-use super::{Linker, ObjSym};
 use std::path::Path;
 
 use oxld_coff::consts::Machine;
@@ -10,6 +11,9 @@ use crate::config::Directives;
 use crate::error::Result;
 use crate::ids::Idx;
 use crate::symtab::SymKind;
+
+use super::parse::parse_object;
+use super::{Linker, ObjSym};
 
 impl Linker {
     /// Adds an LLVM bitcode file: its definitions become [`SymKind::Bitcode`]

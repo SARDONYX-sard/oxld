@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: (C) 2026 SARDONYX
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 //! Reader for compiled resource files (`.res`), the output of `rc.exe`.
 //!
 //! A `.res` file is a sequence of entries, each a header followed by the
