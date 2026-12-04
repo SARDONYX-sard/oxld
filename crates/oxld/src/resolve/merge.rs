@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::error::Lnk;
 use crate::error::Result;
-use crate::ids::{SectionNumber, SymId};
+use crate::ids::{ArchiveId, Idx, SectionNumber, SymId};
 use crate::symtab::{SymKind, leak};
 use crate::{bail, err};
 
@@ -18,9 +18,38 @@ use super::{Import, Linker, ObjFile, ObjSym};
 
 impl Linker {
     /// Marks a symbol as referenced; if it is lazy, schedules its member for loading.
+    ///
+    /// If several archives define the symbol, the one chosen is the first
+    /// met by link.exe, which searches the libraries one at a time, in
+    /// order, starting over until nothing new is found: a member loaded
+    /// from library L references a symbol that is then looked up in L
+    /// itself, then the libraries after L, then (next pass) from the first.
+    /// e.g. `_guard_check_icall` is in both `LIBCMT.lib(checkcfg.obj)` and
+    /// `libucrt.lib(checkcfg.obj)`, and LIBCMT.lib comes first, but:
+    /// - x64: `libucrt.lib(qsort.obj)` references it => libucrt's;
+    /// - x86: `libvcruntime.lib(trnsctrl.obj)` references it => libucrt's
+    ///   too, the next library after libvcruntime.lib.
+    ///
+    /// A reference from an object file (not from an archive) takes the
+    /// first archive.
     pub(super) fn reference(&mut self, id: SymId) {
         let name = self.symtab.get(id).name;
         if let SymKind::Lazy { archive, member } = self.symtab.get(id).kind {
+            let (archive, member) = match (self.loading_from, self.lazy_alternatives.get(&id)) {
+                (Some(cur), Some(others)) => {
+                    // Distance from `cur` in search order, wrapping around.
+                    // e.g. 5 archives, cur = 3: 3 -> 0, 4 -> 1, 0 -> 2.
+                    // Indices < n (n > 0, as `cur` exists): no overflow.
+                    let n = self.archives.len();
+                    let distance =
+                        |a: ArchiveId| a.index().wrapping_add(n).wrapping_sub(cur.index()) % n;
+                    std::iter::once((archive, member))
+                        .chain(others.iter().copied())
+                        .min_by_key(|&(a, _)| distance(a))
+                        .unwrap_or((archive, member))
+                }
+                _ => (archive, member),
+            };
             self.symtab.get_mut(id).kind = SymKind::Undefined;
             // A function override hook, e.g. the x64 CRT's `memcpy` calls
             // `memcpy_$fo$`, with `/ALTERNATENAME:memcpy_$fo$=memcpy_$fo_default$`.

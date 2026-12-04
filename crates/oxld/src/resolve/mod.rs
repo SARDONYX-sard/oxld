@@ -132,6 +132,12 @@ pub struct Linker {
     lib_dirs: Vec<PathBuf>,
     /// Archive members waiting to be loaded: (archive, member header offset).
     queue: VecDeque<(ArchiveId, u32)>,
+    /// Symbols that more than one archive defines: the definitions after
+    /// the first (which is in the symbol's `SymKind::Lazy`), in archive order.
+    /// e.g. `_guard_check_icall`, in both `LIBCMT.lib` and `libucrt.lib`.
+    lazy_alternatives: FxHashMap<SymId, Vec<(ArchiveId, u32)>>,
+    /// The archive whose member is being merged, if any (see [`Linker::reference`]).
+    loading_from: Option<ArchiveId>,
     /// Normalized names of libraries already added (to avoid adding twice).
     added_libs: FxHashSet<String>,
     /// Default libraries requested by `.drectve`, not yet added.
@@ -210,6 +216,8 @@ impl Linker {
             archives: IndexVec::new(),
             lib_dirs,
             queue: VecDeque::new(),
+            lazy_alternatives: FxHashMap::default(),
+            loading_from: None,
             added_libs: FxHashSet::default(),
             pending_default_libs: Vec::new(),
             fail_if_mismatch: FxHashMap::default(),

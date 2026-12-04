@@ -216,6 +216,12 @@ impl Linker {
             } else if sym.kind == SymKind::Undefined {
                 // Someone already needs this symbol: load the member now.
                 self.queue.push_back((archive_id, member));
+            } else if matches!(sym.kind, SymKind::Lazy { archive, .. } if archive != archive_id) {
+                // Also in an earlier archive: see `Linker::reference`.
+                self.lazy_alternatives
+                    .entry(id)
+                    .or_default()
+                    .push((archive_id, member));
             }
         }
         self.archives.push(ArchiveFile {
@@ -245,8 +251,11 @@ impl Linker {
                 .par_iter()
                 .map(|&(a, m)| load_member(&archives[a], m, diag))
                 .collect();
-            for l in loaded {
-                self.merge_loaded(l?)?;
+            for (l, &(a, _)) in loaded.into_iter().zip(&wave) {
+                self.loading_from = Some(a);
+                let r = l.and_then(|l| self.merge_loaded(l));
+                self.loading_from = None;
+                r?;
             }
         }
         Ok(())
