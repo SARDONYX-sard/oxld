@@ -15,9 +15,9 @@ Oxidize + ld = **oxld**: a fast, `link.exe`-compatible PE/COFF linker written in
 oxld accepts the same command line as MSVC `link.exe`:
 
 ```console
-> cl /c /O2 hello.c
-> oxld /nologo hello.obj /OUT:hello.exe
-> hello.exe
+cl /c /O2 hello.c
+oxld /nologo hello.obj /OUT:hello.exe
+hello.exe
 ```
 
 - Options are case-insensitive and may start with `/` or `-` (`/OUT:a.exe`, `-out:a.exe`).
@@ -35,8 +35,8 @@ Objects and library members containing LLVM bitcode are compiled together at
 link time by LLVM's own libLTO (`LTO.dll`), which oxld loads at run time:
 
 ```console
-> clang-cl /c /O2 -flto a.c b.c
-> oxld a.obj b.obj /OUT:app.exe
+clang-cl /c /O2 -flto a.c b.c
+oxld a.obj b.obj /OUT:app.exe
 ```
 
 `LTO.dll` is searched for in this order: `/LTOLIBRARY:<path>`, the
@@ -48,27 +48,108 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
 
 ### Supported today
 
-| Area | Supported |
-| --- | --- |
-| Inputs | COFF objects (incl. `/bigobj`), LLVM bitcode (LTO), static libraries, import libraries (short import format), compiled resources (`.res`, detected by content), `.def` files, `.drectve` directives |
-| Symbols | lazy archive loading, COMDAT (any/nodup/associative), weak externals, `/ALTERNATENAME`, `/INCLUDE`, common symbols, `/FAILIFMISMATCH` |
-| Output | x64 PE32+ EXE and DLL, exports (`.edata`, forwarders, ordinals) and import libraries (`/IMPLIB`), imports (`.idata` + thunks) and delay-loaded imports (`/DELAYLOAD`), base relocations (ASLR), TLS and load-config directories, sorted `.pdata`, resources (`.rsrc`, identical to link.exe's) and application manifests, `/OPT:REF` removal of unreferenced COMDATs and `/OPT:ICF` folding of identical code and read-only data (both on by default without `/DEBUG`, like link.exe), PDB debug info (symbols, publics, line tables, TPI/IPI type merging, including `/Zi` type servers) |
-| Options | `/OUT /ENTRY /NOENTRY /DLL /EXPORT /DEF /IMPLIB /NOIMPLIB /MANIFEST[:EMBED] /MANIFESTUAC /MANIFESTDEPENDENCY /MANIFESTFILE /SUBSYSTEM /MACHINE /BASE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /LARGEADDRESSAWARE /FIXED /TSAWARE /STACK /HEAP /LIBPATH /DEFAULTLIB /NODEFAULTLIB /INCLUDE /ALTERNATENAME /MERGE /OPT:REF|NOREF|ICF|NOICF|LLDLTO /MLLVM /LTOLIBRARY /DELAYLOAD /DEBUG /PDB /PDBALTPATH /FORCE /VERBOSE /TIME /Brepro`; unknown options warn (`LNK4044`) and are ignored |
+#### Inputs
+
+- COFF objects (including `/bigobj`)
+- LLVM bitcode (see [Link-time optimization](#link-time-optimization))
+- static libraries and import libraries (short import format)
+- compiled resources (`.res`, detected by content) and `.def` files
+- `.drectve` directives embedded in objects
+
+#### Symbol resolution
+
+- lazy archive loading
+- COMDAT (any, nodup, associative)
+- weak externals, `/ALTERNATENAME`, `/INCLUDE`, common symbols
+- `/FAILIFMISMATCH`
+
+#### Output
+
+- x64 PE32+ executables and DLLs
+- exports (`.edata`, forwarders, ordinals) and import libraries (`/IMPLIB`)
+- imports (`.idata` + thunks) and delay-loaded imports (`/DELAYLOAD`)
+- base relocations (ASLR), TLS and load-config directories, sorted `.pdata`
+- resources (`.rsrc`, identical to link.exe's) and application manifests
+- `/OPT:REF` (remove unreferenced COMDATs) and `/OPT:ICF` (fold identical
+  code and read-only data); both on by default without `/DEBUG`, like link.exe
+- PDB debug info: symbols, publics, line tables, TPI/IPI type merging
+  (including `/Zi` type servers)
+
+#### Options
+
+- Output: `/OUT` `/DLL` `/ENTRY` `/NOENTRY` `/SUBSYSTEM` `/MACHINE`
+- Exports and imports: `/EXPORT` `/DEF` `/IMPLIB` `/NOIMPLIB` `/DELAYLOAD`
+- Manifest: `/MANIFEST[:EMBED]` `/MANIFESTUAC` `/MANIFESTDEPENDENCY` `/MANIFESTFILE`
+- Image header: `/BASE` `/FIXED` `/DYNAMICBASE` `/HIGHENTROPYVA` `/NXCOMPAT`
+  `/LARGEADDRESSAWARE` `/TSAWARE` `/STACK` `/HEAP`
+- Libraries and symbols: `/LIBPATH` `/DEFAULTLIB` `/NODEFAULTLIB` `/INCLUDE`
+  `/ALTERNATENAME` `/MERGE` `/FORCE`
+- Optimization: `/OPT:REF` `/OPT:NOREF` `/OPT:ICF` `/OPT:NOICF`
+- LTO: `/OPT:LLDLTO=N` `/MLLVM` `/LTOLIBRARY`
+- Debug info: `/DEBUG` `/PDB` `/PDBALTPATH`
+- Diagnostics: `/VERBOSE` `/TIME` `/Brepro`
+
+Unknown options print warning `LNK4044` and are ignored, like link.exe.
+
+## Using oxld with Rust (cargo)
+
+Install oxld:
+
+```console
+cargo install --git https://github.com/SARDONYX-sard/oxld oxld
+```
+
+Then make it the linker for the MSVC target, either per project in
+`.cargo/config.toml`:
+
+```toml
+[target.x86_64-pc-windows-msvc]
+linker = "oxld" # or an absolute path to oxld.exe
+```
+
+or for one shell with an environment variable:
+
+```console
+set CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=oxld
+cargo build --release
+```
+
+rustc passes link.exe-style arguments and finds the Windows SDK and MSVC
+libraries itself, so a Visual Studio developer prompt is not needed. Binaries,
+`cdylib`s and proc-macros link.
+
+### Cross-language LTO with Rust
+
+With `-Clinker-plugin-lto`, rustc writes LLVM bitcode instead of machine code
+and oxld optimizes it at link time, also together with C/C++ compiled by
+`clang-cl -flto`:
+
+```toml
+# .cargo/config.toml
+[target.x86_64-pc-windows-msvc]
+linker = "oxld"
+rustflags = ["-Clinker-plugin-lto"]
+```
+
+oxld needs an `LTO.dll` from an LLVM at least as new as rustc's (see
+`rustc -vV`, line `LLVM version`). Outside a developer prompt Visual Studio's
+`LTO.dll` is not found automatically: point `OXLD_LTO_LIBRARY` at one, or add
+`-Clink-arg=/LTOLIBRARY:<path>` to `rustflags`.
 
 ## GitHub Action
 
 ```yaml
 - uses: SARDONYX-sard/oxld@main
   with:
-    version: latest      # or a tag such as v0.1.0
-    use-for-rust: false  # "true" sets CARGO_TARGET_*_LINKER to oxld (experimental)
+    version: latest # or a tag such as v0.1.0
+    use-for-rust: false # "true" sets CARGO_TARGET_*_LINKER to oxld (experimental)
 ```
 
 ## Building and testing
 
 ```console
-> cargo build --release
-> cargo test --workspace
+cargo build --release
+cargo test --workspace
 ```
 
 The end-to-end tests link programs and run them. Tests that need a C/C++
