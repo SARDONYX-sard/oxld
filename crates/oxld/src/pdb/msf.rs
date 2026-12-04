@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! The MSF container: streams stored in 4 KiB blocks.
 
 use crate::error::Lnk;

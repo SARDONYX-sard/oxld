@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! The debug directory in the image: where the PDB is (CodeView record) and
 //! extended DLL characteristics (CET).
 

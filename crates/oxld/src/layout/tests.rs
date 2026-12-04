@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Tests of the section rules.
 
 use oxld_coff::consts::{

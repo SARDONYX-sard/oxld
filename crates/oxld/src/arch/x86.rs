@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! x86 (i386): relocations and the import thunk.
 //!
 //! Differences from x64 that matter to the linker:

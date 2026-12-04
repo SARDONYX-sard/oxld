@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Hashes for the TPI hash stream.
 
 use crate::pdb::{cstr_at, hash_v1, rd16};

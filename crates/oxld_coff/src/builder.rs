@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Minimal writers for COFF objects, short import objects and archives.
 //!
 //! Used by the linker to write import libraries (`/IMPLIB`), and by tests to

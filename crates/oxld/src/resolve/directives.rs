@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Linker directives (`.drectve`) and what they add: exports, default
 //! libraries, alternate names, manifest dependencies, resources.
 

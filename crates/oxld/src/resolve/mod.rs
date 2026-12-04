@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Loading input files and resolving symbols.
 //!
 //! Structure inspired by LLVM lld's COFF port (`lld/COFF/SymbolTable.cpp`,

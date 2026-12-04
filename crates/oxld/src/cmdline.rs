@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Command-line tokenization: response files and the `LINK` / `_LINK_` environment variables.
 //!
 //! link.exe builds its final argument list like this:

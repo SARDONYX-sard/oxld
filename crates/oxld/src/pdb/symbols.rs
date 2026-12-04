@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! CodeView symbol records: kinds, scopes and the type indices inside them.
 
 use crate::typemerge::{self, RefKind};

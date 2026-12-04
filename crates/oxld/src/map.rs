@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! `/MAP`: a text file listing where everything ended up in the image.
 //!
 //! Useful to find which object a function came from, why the image is large,

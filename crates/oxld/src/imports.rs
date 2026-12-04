@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Import tables (`.idata`) and import thunks.
 //!
 //! # How calling a DLL function works

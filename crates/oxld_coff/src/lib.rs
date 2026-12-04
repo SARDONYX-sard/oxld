@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! PE/COFF format definitions and zero-copy readers.
 //!
 //! # Background: what a linker reads and writes

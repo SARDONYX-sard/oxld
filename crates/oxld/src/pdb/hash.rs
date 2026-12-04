@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Hashes and GUIDs: the PDB name hash and the image/PDB signature.
 
 /// The PDB string hash ("V1", `hashStringV1` in LLVM, `Hasher::lhashPbCb` in

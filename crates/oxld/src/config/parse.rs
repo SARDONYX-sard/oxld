@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! The command line parser: fills a [`Config`] from link.exe options.
 
 use std::path::PathBuf;

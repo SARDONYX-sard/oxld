@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! The PDB info stream, the named stream map and the `/names` string table.
 
 use rustc_hash::FxHashMap;

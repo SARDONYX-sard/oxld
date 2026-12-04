@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Type record layouts: leaf kinds and where type indices sit in a record.
 
 use crate::pdb::{cstr_at, rd16, rd32};

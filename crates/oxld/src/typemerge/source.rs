@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Type sources (an object's `.debug$T`, or a type server PDB) and the
 //! index maps the merge produces for them.
 

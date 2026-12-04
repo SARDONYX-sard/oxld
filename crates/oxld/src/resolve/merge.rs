@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Merging a parsed input into the link: defining and referencing symbols,
 //! imports and the machine type check.
 

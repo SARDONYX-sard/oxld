@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! End-to-end tests: link, then *run* the produced executable.
 //!
 //! Two kinds of tests:

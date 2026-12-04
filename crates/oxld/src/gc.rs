@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! `/OPT:REF`: garbage collection of unreferenced sections.
 //!
 //! # What and why

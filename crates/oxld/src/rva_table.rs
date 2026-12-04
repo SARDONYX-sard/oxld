@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Shared parts of the linker-built RVA tables (`/GUARD:CF`, SafeSEH).
 //!
 //! Such a table lists addresses the loader must know about, e.g. every valid

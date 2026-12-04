@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Linker directives: options embedded in object files (`.drectve`).
 
 use crate::diag::Diag;

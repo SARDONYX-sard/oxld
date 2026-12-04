@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Little helpers to read/write little-endian integers from byte slices.
 //!
 //! COFF/PE is little-endian everywhere, except the archive "first linker

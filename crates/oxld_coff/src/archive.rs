@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Reader for static/import libraries (`.lib`), which use the Unix `ar` archive format.
 //!
 //! # File layout

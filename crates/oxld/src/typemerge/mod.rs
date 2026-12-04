@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Merging CodeView type records (`.debug$T`) into the PDB's TPI and IPI streams.
 //!
 //! # What is being merged

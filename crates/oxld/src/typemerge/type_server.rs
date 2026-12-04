@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Reading types from a type server PDB (`/Zi` objects reference one).
 
 use crate::pdb::rd32;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Strongly typed indexes.
 //!
 //! The linker juggles many kinds of `u32` indexes: into the file list, the

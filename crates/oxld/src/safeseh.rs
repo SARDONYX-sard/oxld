@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! SafeSEH (`/SAFESEH`, x86 only): the table of valid exception handlers.
 //!
 //! # Why x86 needs a table

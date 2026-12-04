@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Program database (`.pdb`) writer: debug info for `/DEBUG`.
 //!
 //! # What a PDB is

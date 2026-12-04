@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Parsers for option values (numbers, versions, pairs, subsystem, manifest).
 
 use oxld_coff::consts::Subsystem;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! Parsing an object file into the linker's view of its sections and
 //! symbols (done in parallel, before merging).
 

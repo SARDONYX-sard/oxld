@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: (C) 2026 SARDONYX
-// SPDX-License-Identifier: Apache-2.0 OR MIT
-
 //! x86 C name decoration, as it matters to exports.
 //!
 //! On x86 the compiler turns a C function name into a symbol name that also
