@@ -54,7 +54,7 @@ mod source;
 mod stream;
 mod type_server;
 
-pub(crate) use records::{FIRST_INDEX, RefKind, leaf, numeric_len};
+pub(crate) use records::{FIRST_INDEX, LeafKind, RefKind, numeric_len};
 pub(crate) use source::{MergedTypes, TypeMap};
 pub(crate) use stream::TypeStream;
 mod ghash;

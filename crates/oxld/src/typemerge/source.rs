@@ -8,7 +8,7 @@ use crate::ids::{FileId, Idx};
 use crate::pdb::{cstr_at, rd16, rd32};
 use crate::resolve::Linker;
 
-use super::records::leaf::*;
+use super::records::LeafKind;
 use super::records::{FIRST_INDEX, RefKind};
 use super::stream::TypeStream;
 
@@ -124,8 +124,8 @@ pub(super) fn object_types(lk: &Linker, fi: FileId) -> ObjTypes {
     if rd32(sec.data, 0) != Some(4) {
         return ObjTypes::None; // not CodeView C13 (`CV_SIGNATURE_C13`)
     }
-    match recs.first().and_then(|r| rd16(r, 2)) {
-        Some(LF_TYPESERVER2) => {
+    match recs.first().and_then(|r| LeafKind::of(r)) {
+        Some(LeafKind::TYPESERVER2) => {
             // Body: GUID (16 bytes), age (u32), NUL-terminated name.
             let rec = recs[0];
             let Some(guid) = rec.get(4..20).and_then(|g| <[u8; 16]>::try_from(g).ok()) else {
@@ -136,7 +136,7 @@ pub(super) fn object_types(lk: &Linker, fi: FileId) -> ObjTypes {
                 Err(_) => ObjTypes::None,
             }
         }
-        Some(LF_PRECOMP) => ObjTypes::None,
+        Some(LeafKind::PRECOMP) => ObjTypes::None,
         _ => ObjTypes::Inline(recs),
     }
 }

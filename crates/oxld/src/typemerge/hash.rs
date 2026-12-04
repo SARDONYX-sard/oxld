@@ -5,7 +5,7 @@
 
 use crate::pdb::{cstr_at, hash_v1, rd16};
 
-use super::records::leaf::*;
+use super::records::LeafKind;
 use super::records::numeric_len;
 
 /// CRC-32 (reflected, polynomial 0xEDB88320) without the final inversion,
@@ -46,16 +46,16 @@ pub(super) fn crc_update(init: u32, data: &[u8]) -> u32 {
 /// struct's full definition from a forward declaration by name, so named
 /// struct/class/union/enum records hash their name; others hash their bytes.
 pub(crate) fn type_record_hash(rec: &[u8]) -> u32 {
-    let kind = rd16(rec, 2).unwrap_or(0);
+    let kind = LeafKind::of(rec).unwrap_or(LeafKind::from_u16(0));
     let body = rec.get(4..).unwrap_or_default();
     // Offset of the name in the body (after the numeric size leaf, if any).
     let name_off = match kind {
-        LF_CLASS | LF_STRUCTURE | LF_INTERFACE => {
+        LeafKind::CLASS | LeafKind::STRUCTURE | LeafKind::INTERFACE => {
             Some(16 + numeric_len(body.get(16..).unwrap_or_default()))
         }
-        LF_UNION => Some(8 + numeric_len(body.get(8..).unwrap_or_default())),
-        LF_ENUM => Some(12),
-        LF_UDT_SRC_LINE | LF_UDT_MOD_SRC_LINE => {
+        LeafKind::UNION => Some(8 + numeric_len(body.get(8..).unwrap_or_default())),
+        LeafKind::ENUM => Some(12),
+        LeafKind::UDT_SRC_LINE | LeafKind::UDT_MOD_SRC_LINE => {
             // Hash of the 4 bytes of the UDT's type index.
             return hash_v1(body.get(..4).unwrap_or_default());
         }

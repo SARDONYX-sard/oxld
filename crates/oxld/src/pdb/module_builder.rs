@@ -119,8 +119,8 @@ impl ModuleBuilder<'_> {
                     .record(id)
                     .filter(|f| {
                         matches!(
-                            rd16(f, 2),
-                            Some(typemerge::leaf::LF_FUNC_ID | typemerge::leaf::LF_MFUNC_ID)
+                            typemerge::LeafKind::of(f),
+                            Some(typemerge::LeafKind::FUNC_ID | typemerge::LeafKind::MFUNC_ID)
                         )
                     })
                     .and_then(|f| rd32(f, 8))

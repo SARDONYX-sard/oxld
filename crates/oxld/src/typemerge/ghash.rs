@@ -8,10 +8,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use rayon::prelude::*;
 
-use crate::pdb::{rd16, rd32, wr16, wr32};
+use crate::pdb::{rd32, wr16, wr32};
 
-use super::records::leaf::*;
-use super::records::{FIRST_INDEX, RefKind, is_id_kind, type_record_refs};
+use super::records::{FIRST_INDEX, LF_PAD0, LeafKind, RefKind, is_id_kind, type_record_refs};
 use super::source::{TypeMap, TypeSource, ref_position};
 use super::stream::TypeStream;
 
@@ -40,7 +39,7 @@ fn global_hashes(src: &TypeSource) -> Vec<u128> {
     let mut buf: Vec<u8> = Vec::new();
     for rec in &src.recs {
         let rec = padded(rec);
-        let kind = rd16(&rec, 2).unwrap_or(0);
+        let kind = LeafKind::of(&rec).unwrap_or(LeafKind::from_u16(0));
         refs.clear();
         type_record_refs(kind, &rec[4..], &mut refs);
         refs.sort_unstable_by_key(|r| r.0);
@@ -112,7 +111,7 @@ pub(super) fn merge_sources(sources: &[TypeSource]) -> (TypeStream, TypeStream, 
     for (si, (src, hashes)) in sources.iter().zip(&ghashes).enumerate() {
         let mut map = Vec::with_capacity(src.recs.len());
         for (ri, (rec, &h)) in src.recs.iter().zip(hashes).enumerate() {
-            let is_id = is_id_kind(rd16(rec, 2).unwrap_or(0));
+            let is_id = LeafKind::of(rec).is_some_and(is_id_kind);
             let entry = *seen.entry(h).or_insert_with(|| {
                 let list = &mut firsts[usize::from(is_id)];
                 list.push((si, ri));
@@ -137,7 +136,11 @@ pub(super) fn merge_sources(sources: &[TypeSource]) -> (TypeStream, TypeStream, 
                 let map = &maps[si];
                 let mut v = padded(src.recs[ri]);
                 let mut refs = Vec::new();
-                type_record_refs(rd16(&v, 2).unwrap_or(0), &v[4..], &mut refs);
+                type_record_refs(
+                    LeafKind::of(&v).unwrap_or(LeafKind::from_u16(0)),
+                    &v[4..],
+                    &mut refs,
+                );
                 for (off, k) in refs {
                     let pos = off.saturating_add(4);
                     if let Some(ti) = rd32(&v, pos) {
