@@ -62,6 +62,7 @@ impl Config {
                 }
                 "cetcompat" => c.cet_compat = !value.is_some_and(|v| v.eq_ignore_ascii_case("no")),
                 "guard" => c.guard.parse(req()?)?,
+                "safeseh" => c.safeseh = Some(yes_no(value)),
                 // An empty path stands for "the output name with `.map`",
                 // which is only known after parsing (see `lib.rs`).
                 "map" => c.map = Some(PathBuf::from(value.unwrap_or_default())),

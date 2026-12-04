@@ -229,7 +229,8 @@ impl Linker {
             "__dynamic_value_reloc_table",
         ]
         .into_iter()
-        // x86 only: the SafeSEH table of valid exception handlers (none yet).
+        // x86 only: the SafeSEH table of valid exception handlers (see
+        // `crate::safeseh`; stays 0 without a table).
         .chain(
             (self.machine == Machine::I386)
                 .then_some(["__safe_se_handler_table", "__safe_se_handler_count"])

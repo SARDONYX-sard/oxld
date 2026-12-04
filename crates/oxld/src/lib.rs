@@ -63,6 +63,8 @@ mod map;
 mod pdb;
 mod resolve;
 mod resources;
+mod rva_table;
+mod safeseh;
 mod symtab;
 mod typemerge;
 mod writer;
@@ -219,11 +221,16 @@ fn finish<A: Arch>(mut lk: Linker, referenced: &IndexVec<SymId, bool>, mut t: Ti
     lk.config.out = Some(out.clone());
     lk.build_resources(&out)?;
     lk.guard = guard::collect(&mut lk);
+    lk.safeseh = safeseh::collect(&lk)?;
     let mut layout = layout::layout::<A>(&mut lk, referenced)?;
     if let Some(mut g) = layout.guard.take() {
         let thunks = layout.delay_load_thunk_rvas();
         guard::finalize(&mut lk, &layout, &mut g, &thunks);
         layout.guard = Some(g);
+    }
+    if let Some(mut s) = layout.safeseh.take() {
+        safeseh::finalize(&mut lk, &layout, &mut s);
+        layout.safeseh = Some(s);
     }
     t.phase("layout");
     let relocs = writer::build_base_relocs::<A>(&lk, &layout)?;

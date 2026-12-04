@@ -97,6 +97,8 @@ pub enum ChunkSource {
     DelayPdata,
     /// A Control Flow Guard table (see [`crate::guard`]).
     GuardTable(crate::guard::Table),
+    /// The x86 SafeSEH handler table (see [`crate::safeseh`]).
+    SafeSehTable,
 }
 
 /// The unit of layout: a contiguous block placed in an output section.
@@ -161,6 +163,8 @@ pub struct Layout {
     pub debug_chunk: ChunkId,
     /// `/GUARD:CF` tables.
     pub guard: Option<crate::guard::GuardTables>,
+    /// x86 SafeSEH table (`None` without one).
+    pub safeseh: Option<crate::safeseh::SafeSeh>,
     /// `TimeDateStamp` of the image: seconds since 1970, or 0 with `/Brepro`.
     pub timestamp: u32,
     /// Size of all headers, rounded to `FILE_ALIGN`.

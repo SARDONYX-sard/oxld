@@ -472,6 +472,21 @@ pub struct Config {
     /// - e.g. `cl /guard:cf app.c /link /GUARD:CF`.
     pub guard: Guard,
 
+    /// `/SAFESEH[:NO]` (x86 only)
+    ///
+    /// - Meaning: Safe Structured Exception Handling. On x86, exception
+    ///   handlers are found through records on the stack, so a buffer overflow
+    ///   could replace one with an attacker's address; with SafeSEH, Windows
+    ///   only calls handlers listed in a table in the image.
+    /// - Action: builds that table from the objects' `.sxdata` sections (see
+    ///   [`crate::safeseh`]) and points `___safe_se_handler_table` /
+    ///   `___safe_se_handler_count` of the load config structure at it.
+    /// - Range: `None` (default) = build the table if every object supports
+    ///   it, else quietly build none; `Some(true)` = an object without SafeSEH
+    ///   support is an error (LNK2026); `Some(false)` = no table.
+    /// - e.g. `ml /safeseh` marks an assembly object as compatible.
+    pub safeseh: Option<bool>,
+
     /// `/RELEASE`
     ///
     /// - Meaning: mark a release build.
@@ -547,6 +562,7 @@ impl Default for Config {
             dependent_load_flag: None,
             cet_compat: false,
             guard: Guard::default(),
+            safeseh: None,
             map: None,
             map_exports: false,
             release: false,

@@ -813,6 +813,21 @@ fn compare_with_link_exe_on(target: Target, sources: &[&str], cflags: &[&str], l
         String::from_utf8_lossy(&out.stderr)
     );
 
+    if let Target::X86 = target {
+        let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+        let (ref_no_seh, ref_handlers) = safeseh_info(&read("ref.exe"));
+        let (ox_no_seh, ox_handlers) = safeseh_info(&read("ox.exe"));
+        assert_eq!(
+            ox_no_seh, ref_no_seh,
+            "IMAGE_DLLCHARACTERISTICS_NO_SEH differs"
+        );
+        assert_eq!(
+            ox_handlers.len(),
+            ref_handlers.len(),
+            "SafeSEH handler count differs"
+        );
+    }
+
     let expected = run(&dir.path().join("ref.exe"));
     let actual = run(&dir.path().join("ox.exe"));
     assert_eq!(
@@ -865,6 +880,129 @@ fn msvc_x86_cpp_static_crt() {
         &["cpp_main.cpp", "cpp_join.cpp"],
         &["/O2", "/EHsc", "/MT"],
         &[],
+    );
+}
+
+/// Reads the SafeSEH state of an x86 (PE32) image: whether
+/// `IMAGE_DLLCHARACTERISTICS_NO_SEH` is set, and the handler RVAs of the load
+/// config structure's `SEHandlerTable` (empty without one).
+fn safeseh_info(image: &[u8]) -> (bool, Vec<u32>) {
+    let u16_at = |o: usize| u16::from_le_bytes(image[o..o + 2].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(image[o..o + 4].try_into().unwrap());
+    let pe = u32_at(0x3c) as usize;
+    let opt = pe + 24;
+    assert_eq!(u16_at(opt), 0x10b, "not a PE32 image");
+    let sections = opt + u16_at(pe + 20) as usize;
+    let file_off = |rva: u32| {
+        (0..u16_at(pe + 6) as usize)
+            .map(|i| sections + 40 * i)
+            .find_map(|h| {
+                let delta = rva.checked_sub(u32_at(h + 12))?;
+                (delta < u32_at(h + 16)).then(|| (u32_at(h + 20) + delta) as usize)
+            })
+            .expect("RVA in a section")
+    };
+    let image_base = u32_at(opt + 28);
+    let no_seh = u16_at(opt + 70) & 0x400 != 0;
+
+    // Data directory 10 = load config; `SEHandlerTable` (a VA) at 64,
+    // `SEHandlerCount` at 68.
+    let lc_rva = u32_at(opt + 96 + 10 * 8);
+    if lc_rva == 0 {
+        return (no_seh, Vec::new());
+    }
+    let lc = file_off(lc_rva);
+    let (table_va, count) = (u32_at(lc + 64), u32_at(lc + 68));
+    if count == 0 {
+        return (no_seh, Vec::new());
+    }
+    let table = file_off(table_va - image_base);
+    let handlers = (0..count as usize).map(|i| u32_at(table + 4 * i)).collect();
+    (no_seh, handlers)
+}
+
+/// x86 SafeSEH without MSVC: an object lists its exception handler in
+/// `.sxdata`, and `@feat.00` bit 0 says it lists them all. Like link.exe:
+/// - every object compatible: the handler goes into the table;
+/// - no handler, or no load config structure: `NO_SEH` instead;
+/// - an incompatible object: no table, or with `/SAFESEH` LNK2026 + LNK1281;
+/// - `/SAFESEH:NO`: no table and no `NO_SEH`.
+#[test]
+fn x86_safeseh_table_and_no_seh_flag() {
+    const RDATA: u32 = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | 0x0030_0000;
+    // `safe`: set `@feat.00` bit 0. `handler`: list `_handler` in `.sxdata`.
+    // `load_config`: define `__load_config_used`, which refers to the table.
+    let obj = |safe: bool, handler: bool, load_config: bool| {
+        let mut b = ObjectBuilder::new(Machine::I386);
+        // _start: xor eax, eax; ret    _handler: ret
+        let t = b.add_section(".text", TEXT, &[0x31, 0xc0, 0xc3, 0xc3]);
+        b.add_symbol("_start", 0, t as i32, sym_class::EXTERNAL);
+        let h = b.add_symbol("_handler", 3, t as i32, sym_class::STATIC);
+        if safe {
+            b.add_symbol("@feat.00", 1, IMAGE_SYM_ABSOLUTE, sym_class::STATIC);
+        }
+        if handler {
+            b.add_section(".sxdata", IMAGE_SCN_LNK_INFO, &h.to_le_bytes());
+        }
+        if load_config {
+            // `Size` = 72; `SEHandlerTable` at 64, `SEHandlerCount` at 68.
+            let mut lc = vec![0u8; 72];
+            lc[0] = 72;
+            let s = b.add_section(".rdata", RDATA, &lc);
+            b.add_symbol("__load_config_used", 0, s as i32, sym_class::EXTERNAL);
+            let table = b.add_symbol("___safe_se_handler_table", 0, 0, sym_class::EXTERNAL);
+            let count = b.add_symbol("___safe_se_handler_count", 0, 0, sym_class::EXTERNAL);
+            b.add_reloc(s, 64, table, i386::DIR32);
+            b.add_reloc(s, 68, count, i386::DIR32);
+        }
+        b.build()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "safe.obj", &obj(true, true, true));
+    write(dir.path(), "nohandler.obj", &obj(true, false, true));
+    write(dir.path(), "nolc.obj", &obj(true, true, false));
+    write(dir.path(), "unsafe.obj", &obj(false, true, true));
+    // An object without SafeSEH support (e.g. assembly), with data only.
+    let mut b = ObjectBuilder::new(Machine::I386);
+    b.add_section(".data", DATA, &[1, 2, 3, 4]);
+    write(dir.path(), "asm.obj", &b.build());
+
+    let link = |out: &str, args: &[&str]| {
+        let out_arg = format!("/OUT:{out}");
+        let mut all = vec!["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "/OPT:NOREF", &out_arg];
+        all.extend(args);
+        link_ok(dir.path(), &all);
+        let image = std::fs::read(dir.path().join(out)).unwrap();
+        assert_eq!(run(&dir.path().join(out)).status.code(), Some(0), "{out}");
+        (safeseh_info(&image), opt_u32(&image, 16))
+    };
+
+    // `_start` is the first byte of `.text` and `_handler` 3 bytes later.
+    let ((no_seh, handlers), entry) = link("safe.exe", &["safe.obj"]);
+    assert!(!no_seh);
+    assert_eq!(handlers, [entry + 3]);
+
+    let info = |out: &str, args: &[&str]| link(out, args).0;
+    assert_eq!(info("nohandler.exe", &["nohandler.obj"]), (true, vec![]));
+    assert_eq!(info("nolc.exe", &["nolc.obj"]), (true, vec![]));
+    assert_eq!(info("unsafe.exe", &["unsafe.obj"]), (false, vec![]));
+    assert_eq!(info("mixed.exe", &["safe.obj", "asm.obj"]), (false, vec![]));
+    assert_eq!(
+        info("off.exe", &["safe.obj", "/SAFESEH:NO"]),
+        (false, vec![])
+    );
+
+    let out = oxld()
+        .current_dir(dir.path())
+        .args(["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "/SAFESEH"])
+        .args(["/OUT:err.exe", "safe.obj", "asm.obj"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("asm.obj : error LNK2026") && stderr.contains("fatal error LNK1281"),
+        "{stderr}"
     );
 }
 

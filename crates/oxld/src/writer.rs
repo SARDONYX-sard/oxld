@@ -461,6 +461,17 @@ fn write_into<A: Arch>(
                     }
                     Ok(())
                 }
+                ChunkSource::SafeSehTable => {
+                    // Sorted handler RVAs, 4 bytes each; like the guard
+                    // tables, the chunk may be longer and ends in zeros.
+                    if let Some(s) = &layout.safeseh {
+                        let (slots, _) = out.as_chunks_mut::<4>();
+                        for (slot, rva) in slots.iter_mut().zip(&s.rvas) {
+                            *slot = rva.to_le_bytes();
+                        }
+                    }
+                    Ok(())
+                }
                 ChunkSource::Common(_) => Ok(()),
             }
         })?;
@@ -655,6 +666,10 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
     }
     if cfg.guard.enabled() {
         dllc |= dll_chars::GUARD_CF;
+    }
+    // x86: every object supports SafeSEH, yet there is no handler to list.
+    if layout.safeseh.as_ref().is_some_and(|s| s.no_seh) {
+        dllc |= dll_chars::NO_SEH;
     }
     if cfg.ts_aware && !cfg.dll {
         dllc |= dll_chars::TERMINAL_SERVER_AWARE;

@@ -112,6 +112,8 @@ pub enum Lnk {
     /// "code generation failed": link-time code generation (LTO) could not
     /// compile its input, including MSVC `/GL` objects, which oxld cannot read.
     CodeGenerationFailed = 1257,
+    /// "Unable to generate SAFESEH image" (after LNK2026 with `/SAFESEH`).
+    SafeSehImageFailed = 1281,
     /// "Unexpected PDB error" (here: debug info oxld cannot read).
     PdbUnexpected = 1318,
     /// "entry point must be defined" (also printed when there is nothing to
@@ -127,6 +129,8 @@ pub enum Lnk {
     Addr32InvalidWithoutLargeAddressAwareNo = 2017,
     /// "unresolved external symbol 'symbol' referenced in function 'function'".
     UnresolvedExternalReferenced = 2019,
+    /// "module unsafe for SAFESEH image." (an object without SafeSEH support).
+    ModuleUnsafeForSafeSeh = 2026,
     /// "mismatch detected for 'name'" (`/FAILIFMISMATCH`).
     MismatchDetected = 2038,
 

@@ -160,6 +160,8 @@ pub struct Linker {
     pub forced: bool,
     /// `/GUARD:CF` tables, collected after `/OPT:REF`, taken by layout.
     pub guard: Option<crate::guard::GuardTables>,
+    /// x86 SafeSEH table, collected after `/OPT:REF`, taken by layout.
+    pub safeseh: Option<crate::safeseh::SafeSeh>,
     /// LLVM bitcode inputs, compiled together by [`Linker::run_lto`].
     bitcode: IndexVec<BitcodeId, crate::lto::BitcodeModule>,
     /// `LTO.dll`, loaded when the first bitcode input shows up.
@@ -217,6 +219,7 @@ impl Linker {
             icf_folds: Vec::new(),
             forced: false,
             guard: None,
+            safeseh: None,
             bitcode: IndexVec::new(),
             lto: None,
         }

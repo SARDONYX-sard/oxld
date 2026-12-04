@@ -20,6 +20,7 @@ use crate::guard::{GuardTables, Table};
 use crate::ids::{ChunkId, IndexVec, SymId};
 use crate::imports::ImportTables;
 use crate::resolve::Linker;
+use crate::safeseh::SafeSeh;
 use crate::symtab::SymKind;
 
 use super::rules::{
@@ -108,6 +109,10 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
     if let Some(g) = &mut guard {
         push_guard_chunks(lk, &imports, g, &mut chunks);
     }
+    let mut safeseh = lk.safeseh.take();
+    if let Some(s) = &mut safeseh {
+        push_safeseh_chunk(lk, s, &mut chunks);
+    }
 
     // 2. Group chunks into output sections, in link.exe's order.
     let mut sections = group_sections(&lk.merges, &chunks);
@@ -138,6 +143,7 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
         debug_dir,
         debug_chunk,
         guard,
+        safeseh,
         timestamp: if lk.config.brepro {
             0
         } else {
@@ -317,6 +323,22 @@ fn push_guard_chunks(
         ));
     }
     crate::guard::define_table_symbols(lk, g);
+}
+
+/// The SafeSEH table chunk (sized before ICF folding; filled after layout),
+/// and the symbol that points at it.
+fn push_safeseh_chunk(lk: &mut Linker, s: &mut SafeSeh, chunks: &mut IndexVec<ChunkId, Chunk>) {
+    let size = s.max_size();
+    if size != 0 {
+        s.chunk = chunks.push(new_chunk(
+            ChunkSource::SafeSehTable,
+            crate::safeseh::CHUNK_NAME,
+            size,
+            4,
+            RDATA,
+        ));
+    }
+    crate::safeseh::define_table_symbol(lk, s);
 }
 
 /// Groups chunks into output sections by name (after `/MERGE` and the

@@ -41,10 +41,12 @@
 
 use oxld_coff::consts::{IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE};
 
-use crate::ids::{ChunkId, FileId, SectionNumber, SymId};
-use crate::layout::{Addr, Layout};
-use crate::resolve::{Linker, ObjSym};
-use crate::symtab::SymKind;
+use crate::arch::c_symbol;
+use crate::ids::{ChunkId, FileId};
+use crate::layout::Layout;
+use crate::resolve::Linker;
+use crate::rva_table::{Target, set_absolute};
+use crate::symtab::{SymKind, leak};
 
 /// `@feat.00` bit: the object was compiled with `/guard:cf`.
 const FEAT_GUARD_CF: u32 = 0x800;
@@ -116,19 +118,6 @@ impl Table {
     }
 }
 
-/// An address that goes into a table, resolved to an RVA after layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Target {
-    /// `value` bytes into `section` of `file` (a file-local symbol).
-    Local {
-        file: FileId,
-        section: SectionNumber,
-        value: u32,
-    },
-    /// A global symbol, e.g. a function or (in `.giats$y`) `__imp_f`.
-    Global(SymId),
-}
-
 /// The tables of one link: targets collected before layout, RVAs after.
 #[derive(Debug)]
 pub struct GuardTables {
@@ -183,15 +172,7 @@ pub fn collect(lk: &mut Linker) -> Option<GuardTables> {
         if !loaded(f) {
             continue;
         }
-        let target = |index: u32| match f.syms.get(index as usize) {
-            Some(&ObjSym::Local { section, value }) => Some(Target::Local {
-                file: fi,
-                section,
-                value,
-            }),
-            Some(&ObjSym::Global(id)) => Some(Target::Global(id)),
-            _ => None,
-        };
+        let target = |index: u32| Target::of(f, fi, index);
 
         // Instrumented: the compiler listed the targets.
         if f.feat00 & (FEAT_GUARD_CF | FEAT_GUARD_EHCONT) != 0 {
@@ -317,7 +298,10 @@ pub fn define_table_symbols(lk: &mut Linker, t: &GuardTables) {
         if chunk.is_none() {
             continue; // empty: stays 0
         }
-        let (id, _) = lk.symtab.intern(table.table_symbol());
+        // A C name: `___guard_fids_table` on x86.
+        let (id, _) = lk
+            .symtab
+            .intern(leak(c_symbol(lk.machine, table.table_symbol())));
         let sym = lk.symtab.get_mut(id);
         sym.kind = SymKind::LinkerChunk;
         sym.chunk = chunk;
@@ -333,20 +317,7 @@ pub fn finalize(lk: &mut Linker, layout: &Layout, t: &mut GuardTables, delay_thu
     for table in Table::ALL {
         let mut rvas: Vec<u32> = t.targets[table as usize]
             .iter()
-            .filter_map(|&target| {
-                let addr = match target {
-                    Target::Local {
-                        file,
-                        section,
-                        value,
-                    } => layout.section_addr(lk, file, section, value),
-                    Target::Global(id) => layout.global_addr(lk, id),
-                };
-                match addr {
-                    Addr::Rva(rva) => Some(rva),
-                    _ => None,
-                }
-            })
+            .filter_map(|&target| target.rva(lk, layout))
             .collect();
         if table == Table::Fids && lk.config.guard.cf {
             rvas.extend_from_slice(delay_thunks);
@@ -370,22 +341,4 @@ pub fn finalize(lk: &mut Linker, layout: &Layout, t: &mut GuardTables, delay_thu
         flags |= EH_CONTINUATION_TABLE_PRESENT;
     }
     set_absolute(lk, "__guard_flags", u64::from(flags));
-}
-
-/// Gives a linker-defined absolute symbol (e.g. `__guard_flags`) its value.
-fn set_absolute(lk: &mut Linker, name: &'static str, value: u64) {
-    // A C name: `___guard_flags` on x86.
-    let name = crate::symtab::leak(crate::arch::c_symbol(lk.machine, name));
-    let (id, _) = lk.symtab.intern(name);
-    let sym = lk.symtab.get_mut(id);
-    if let SymKind::Absolute {
-        linker_defined: true,
-        ..
-    } = sym.kind
-    {
-        sym.kind = SymKind::Absolute {
-            value,
-            linker_defined: true,
-        };
-    }
 }
