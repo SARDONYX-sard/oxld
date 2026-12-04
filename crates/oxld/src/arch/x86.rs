@@ -14,6 +14,8 @@
 use oxld_coff::bytes::put_u32;
 use oxld_coff::consts::{Machine, base_reloc, i386};
 
+use crate::delayimp::DelayCode;
+
 use super::{Arch, RelocError, RelocInput, rd32};
 
 /// x86 (i386), machine type `0x14c`.
@@ -31,6 +33,7 @@ impl Arch for X86 {
     /// The traditional Win32 defaults (link.exe uses them too).
     const DEFAULT_BASE_EXE: u64 = 0x40_0000;
     const DEFAULT_BASE_DLL: u64 = 0x1000_0000;
+    const DELAY_CODE: &'static DelayCode = &crate::delayimp::X86_CODE;
 
     fn reloc_width(kind: u16) -> Option<usize> {
         match kind {

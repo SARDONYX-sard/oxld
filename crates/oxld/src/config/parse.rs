@@ -160,10 +160,8 @@ impl Config {
                 },
                 "include" => c.includes.push(req()?.to_string()),
                 "delayload" => {
+                    // The linker also pulls in the helper (`crate::delayimp::helper`).
                     let dll = req()?.to_ascii_lowercase();
-                    if c.delay_loads.is_empty() {
-                        c.includes.push(crate::delayimp::HELPER.to_string());
-                    }
                     if !c.delay_loads.contains(&dll) {
                         c.delay_loads.push(dll);
                     }

@@ -214,7 +214,8 @@ pub fn build_base_relocs<A: Arch>(lk: &Linker, layout: &Layout) -> Result<Vec<u8
     }
     if !layout.delay_chunks[1].is_none() {
         let data_rva = layout.chunks[layout.delay_chunks[1]].rva;
-        sites.extend(layout.imports.delay.base_reloc_sites(data_rva));
+        let code_rva = layout.chunks[layout.delay_chunks[2]].rva;
+        sites.extend(layout.imports.delay.base_reloc_sites(data_rva, code_rva));
     }
     sites.par_sort_unstable();
 
@@ -414,16 +415,20 @@ fn write_into<A: Arch>(
                     // undefined helper was already reported (or /FORCE).
                     let helper = lk
                         .symtab
-                        .find(crate::delayimp::HELPER)
+                        .find(crate::delayimp::helper(A::MACHINE))
                         .map(|id| layout.global_addr(lk, id));
                     let helper_rva = match helper {
                         Some(Addr::Rva(rva)) => rva,
                         _ => 0,
                     };
-                    layout
-                        .imports
-                        .delay
-                        .write_code(out, c.rva, rdata_rva, data_rva, helper_rva);
+                    layout.imports.delay.write_code(
+                        out,
+                        c.rva,
+                        rdata_rva,
+                        data_rva,
+                        helper_rva,
+                        layout.image_base,
+                    );
                     Ok(())
                 }
                 ChunkSource::DelayPdata => {

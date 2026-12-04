@@ -184,7 +184,7 @@ impl ImportTables {
                 }),
             }
         }
-        t.delay = DelayTables::build(lk, &delayed)?;
+        t.delay = DelayTables::build(lk, &delayed, A::DELAY_CODE, A::PTR_SIZE)?;
         // link.exe: LNK4199 for a /DELAYLOAD DLL nothing imports from.
         for d in &lk.config.delay_loads {
             if !t.delay.dlls.iter().any(|x| x.name.eq_ignore_ascii_case(d)) {

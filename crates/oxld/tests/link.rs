@@ -694,6 +694,14 @@ impl Target {
             Self::X86 => "vcvarsamd64_x86.bat",
         }
     }
+
+    /// The `/MACHINE` value.
+    fn machine(self) -> &'static str {
+        match self {
+            Self::X64 => "x64",
+            Self::X86 => "x86",
+        }
+    }
 }
 
 /// Environment variables set by `vcvars64.bat`, or `None` if MSVC is not installed.
@@ -1028,6 +1036,19 @@ fn msvc_delay_load() {
     );
 }
 
+/// x86 `/DELAYLOAD`: 4-byte delay IAT entries, load thunks and tail merge
+/// with absolute operands (`HIGHLOW` base relocations), and the stdcall
+/// helper `___delayLoadHelper2@8`.
+#[test]
+fn msvc_x86_delay_load() {
+    compare_with_link_exe_on(
+        Target::X86,
+        &["delay_main.c"],
+        &["/O2", "/MD"],
+        &["version.lib", "delayimp.lib", "/DELAYLOAD:version.dll"],
+    );
+}
+
 /// `/GUARD:CF` with `/DELAYLOAD`: a delay-loaded function called through a
 /// pointer is first its load thunk, which must be a valid target.
 #[test]
@@ -1090,7 +1111,19 @@ fn msvc_guard_cf() {
 /// caught by the program.
 #[test]
 fn msvc_delay_load_missing_dll_exception() {
-    let Some(env) = msvc_env() else {
+    delay_load_missing_dll_on(Target::X64);
+}
+
+/// x86: the exception unwinds through the tail merge by SEH frames (no
+/// `.pdata` on x86).
+#[test]
+fn msvc_x86_delay_load_missing_dll_exception() {
+    delay_load_missing_dll_on(Target::X86);
+}
+
+/// [`msvc_delay_load_missing_dll_exception`] for `target`.
+fn delay_load_missing_dll_on(target: Target) {
+    let Some(env) = msvc_env_for(target) else {
         eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
         return;
     };
@@ -1107,12 +1140,8 @@ fn msvc_delay_load_missing_dll_exception() {
         "LIBRARY nosuch\nEXPORTS\n  ghost_fn\n",
     )
     .unwrap();
-    let def = [
-        "/nologo",
-        "/def:nosuch.def",
-        "/machine:x64",
-        "/out:nosuch.lib",
-    ];
+    let machine = format!("/machine:{}", target.machine());
+    let def = ["/nologo", "/def:nosuch.def", &machine, "/out:nosuch.lib"];
     msvc(env, dir.path(), "lib.exe", &def);
     msvc(
         env,

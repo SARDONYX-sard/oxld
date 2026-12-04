@@ -6,6 +6,8 @@
 use oxld_coff::bytes::put_u32;
 use oxld_coff::consts::{Machine, amd64, base_reloc};
 
+use crate::delayimp::DelayCode;
+
 use super::{Arch, RelocError, RelocInput, rd32};
 
 /// x64 (AMD64), machine type `0x8664`.
@@ -23,6 +25,7 @@ impl Arch for X64 {
     /// Above 4 GiB, so that code assuming 32-bit pointers fails early.
     const DEFAULT_BASE_EXE: u64 = 0x1_4000_0000;
     const DEFAULT_BASE_DLL: u64 = 0x1_8000_0000;
+    const DELAY_CODE: &'static DelayCode = &crate::delayimp::X64_CODE;
 
     fn reloc_width(kind: u16) -> Option<usize> {
         match kind {

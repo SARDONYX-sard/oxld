@@ -181,7 +181,13 @@ impl Linker {
         for spec in std::mem::take(&mut self.config.exports) {
             self.add_export(spec, ExportSource::CommandLine);
         }
-        for inc in std::mem::take(&mut self.config.includes) {
+        // `/DELAYLOAD` needs the helper from delayimp.lib, like an `/INCLUDE`.
+        let helper = (!self.config.delay_loads.is_empty())
+            .then(|| crate::delayimp::helper(self.machine).to_string());
+        for inc in std::mem::take(&mut self.config.includes)
+            .into_iter()
+            .chain(helper)
+        {
             let (id, _) = self.symtab.intern(leak(inc));
             self.roots.push(id);
             self.reference(id);

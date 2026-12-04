@@ -44,8 +44,10 @@ fn opt_ref_default_depends_on_debug() {
     assert!(!icf(&["a.obj", "/OPT:NOICF"]));
 }
 
+/// Each DLL once, case-insensitively. (The helper, whose name depends on the
+/// machine, is added when resolution starts: see `crate::delayimp::helper`.)
 #[test]
-fn delay_load_requires_the_helper_once() {
+fn delay_load_dlls_are_deduplicated() {
     let args: Vec<String> = [
         "a.obj",
         "/DELAYLOAD:User32.dll",
@@ -57,7 +59,7 @@ fn delay_load_requires_the_helper_once() {
     .collect();
     let c = Config::parse(&args, Diag::default()).unwrap();
     assert_eq!(c.delay_loads, ["user32.dll", "x.dll"]);
-    assert_eq!(c.includes, ["__delayLoadHelper2"]);
+    assert!(c.includes.is_empty());
 }
 
 #[test]

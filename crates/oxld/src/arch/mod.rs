@@ -58,6 +58,8 @@ pub(crate) trait Arch: Copy + Send + Sync + 'static {
     /// `ImageBase` when `/BASE` is not given, for an EXE and a DLL.
     const DEFAULT_BASE_EXE: u64;
     const DEFAULT_BASE_DLL: u64;
+    /// The `/DELAYLOAD` load thunk and tail merge (see [`crate::delayimp`]).
+    const DELAY_CODE: &'static crate::delayimp::DelayCode;
 
     /// Width in bytes of the field relocation `kind` patches (`None` = nothing
     /// to patch, e.g. `ABSOLUTE`).

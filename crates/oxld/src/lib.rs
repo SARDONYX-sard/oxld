@@ -196,12 +196,12 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
     match lk.machine {
         Machine::Amd64 => finish::<X64>(lk, &referenced, t),
         Machine::I386 => {
-            // Not ported to x86 yet: their stubs and symbol names differ.
-            if !lk.config.delay_loads.is_empty() || lk.config.guard.enabled() {
+            // Not ported to x86 yet: its tables and symbol names differ.
+            if lk.config.guard.enabled() {
                 crate::bail!(
                     "LINK",
                     Lnk::MachineConflict,
-                    "/DELAYLOAD and /GUARD are not supported for X86 yet"
+                    "/GUARD is not supported for X86 yet"
                 );
             }
             finish::<X86>(lk, &referenced, t)
