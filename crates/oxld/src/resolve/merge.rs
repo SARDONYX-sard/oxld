@@ -168,6 +168,7 @@ impl Linker {
             leader,
             directives,
             feat00,
+            vol_md,
         } = p;
         self.check_machine(&name, obj.machine)?;
         let file_id = self.files.next_id();
@@ -316,6 +317,7 @@ impl Linker {
             sections,
             syms: obj_syms,
             feat00,
+            vol_md,
         });
 
         if let Some(d) = directives {

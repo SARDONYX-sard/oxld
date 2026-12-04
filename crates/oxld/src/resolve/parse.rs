@@ -49,6 +49,7 @@ pub(crate) struct ParsedObject {
     /// Parsed `.drectve` contents.
     pub(super) directives: Option<Directives>,
     pub(super) feat00: u32,
+    pub(super) vol_md: u32,
 }
 
 /// Parses an object file: sections, symbols, COMDAT info and directives.
@@ -148,6 +149,7 @@ pub(crate) fn parse_object(name: String, data: &'static [u8], diag: &Diag) -> Re
     let mut obj_syms = vec![ObjSym::None; obj.num_symbols as usize];
     let mut externals = Vec::new();
     let mut feat00 = 0;
+    let mut vol_md = 0;
     for s in &syms {
         match (s.storage_class, s.section_number) {
             (sym_class::EXTERNAL, _) | (sym_class::WEAK_EXTERNAL, _) => {
@@ -175,8 +177,10 @@ pub(crate) fn parse_object(name: String, data: &'static [u8], diag: &Diag) -> Re
                 };
             }
             (sym_class::STATIC, IMAGE_SYM_ABSOLUTE) => {
-                if s.name == "@feat.00" {
-                    feat00 = s.value;
+                match s.name {
+                    "@feat.00" => feat00 = s.value,
+                    "@vol.md" => vol_md = s.value,
+                    _ => {}
                 }
                 obj_syms[s.index as usize] = ObjSym::Abs(s.value)
             }
@@ -194,6 +198,7 @@ pub(crate) fn parse_object(name: String, data: &'static [u8], diag: &Diag) -> Re
         leader,
         directives,
         feat00,
+        vol_md,
     })
 }
 

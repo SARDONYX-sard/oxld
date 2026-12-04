@@ -121,23 +121,7 @@ pub fn collect(lk: &Linker) -> Result<Option<SafeSeh>> {
         );
     }
 
-    let mut handlers = Vec::new();
-    for (fi, f) in lk.files.iter_enumerated() {
-        if !loaded(f) {
-            continue;
-        }
-        for sec in f.sections.iter().filter(|s| s.name == ".sxdata") {
-            // e.g. `05 00 00 00` = symbol #5 of this object, `__except_handler4`.
-            let (indices, _) = sec.data.as_chunks::<4>();
-            handlers.extend(
-                indices
-                    .iter()
-                    .filter_map(|b| Target::of(f, fi, u32::from_le_bytes(*b))),
-            );
-        }
-    }
-    handlers.sort_unstable();
-    handlers.dedup();
+    let handlers = handlers(lk);
 
     let load_config = leak(c_symbol(lk.machine, "_load_config_used"));
     let has_load_config = lk
@@ -178,4 +162,27 @@ pub fn finalize(lk: &mut Linker, layout: &Layout, t: &mut SafeSeh) {
     rvas.dedup();
     set_absolute(lk, "__safe_se_handler_count", rvas.len() as u64);
     t.rvas = rvas;
+}
+
+/// The exception handlers that the loaded objects declare in `.sxdata`,
+/// sorted and unique.
+fn handlers(lk: &Linker) -> Vec<Target> {
+    let mut handlers = Vec::new();
+    for (fi, f) in lk.files.iter_enumerated() {
+        if !f.sections.iter().any(|s| s.live) {
+            continue; // not loaded
+        }
+        for sec in f.sections.iter().filter(|s| s.name == ".sxdata") {
+            // e.g. `05 00 00 00` = symbol #5 of this object, `__except_handler4`.
+            let (indices, _) = sec.data.as_chunks::<4>();
+            handlers.extend(
+                indices
+                    .iter()
+                    .filter_map(|b| Target::of(f, fi, u32::from_le_bytes(*b))),
+            );
+        }
+    }
+    handlers.sort_unstable();
+    handlers.dedup();
+    handlers
 }

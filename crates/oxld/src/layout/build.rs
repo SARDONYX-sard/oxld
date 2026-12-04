@@ -62,7 +62,9 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
     let idata_chunk = push_if(&mut chunks, imports.size > 0, || {
         new_chunk(ChunkSource::ImportTables, ".idata", imports.size, 8, RDATA)
     });
-    let delay_chunks = push_delay_chunks(&imports, &mut chunks);
+    // `/GUARD:CF`: the delay IAT gets its own section (see `push_delay_chunks`).
+    let own_didat = lk.guard.is_some() && lk.config.guard.cf;
+    let delay_chunks = push_delay_chunks(&imports, &mut chunks, own_didat);
 
     let dll_name = lk
         .config
@@ -110,9 +112,23 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
     if let Some(s) = &mut safeseh {
         push_safeseh_chunk(lk, s, &mut chunks);
     }
+    let mut volatile = lk.volatile.take();
+    if let Some(v) = &mut volatile {
+        v.chunk = chunks.push(new_chunk(
+            ChunkSource::VolatileMetadata,
+            crate::volatile::CHUNK_NAME,
+            0, // known after `group_sections`
+            4,
+            RDATA,
+        ));
+        crate::volatile::define_symbol(lk, v);
+    }
 
     // 2. Group chunks into output sections, in link.exe's order.
-    let mut sections = group_sections(&lk.merges, &chunks);
+    let mut sections = group_sections(&lk.merges, &chunks, own_didat);
+    if let Some(v) = &mut volatile {
+        chunks[v.chunk].size = v.size(lk, &sections, &chunks);
+    }
 
     // 3. Assign addresses.
     let extent = assign_addresses(
@@ -141,6 +157,7 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
         debug_chunk,
         guard,
         safeseh,
+        volatile,
         timestamp: if lk.config.brepro {
             0
         } else {
@@ -239,15 +256,23 @@ fn push_input_chunks(
 
 /// `/DELAYLOAD` chunks, in the order of [`Layout::delay_chunks`]; all
 /// `ChunkId::NONE` without delay imports.
+///
+/// `own_didat`: put the IAT alone in a `.didat` section, like link.exe with
+/// `/GUARD:CF`. The image then says so in its guard flags, and the loader
+/// keeps the IAT read-only except while the delay-load helper writes it:
+/// e.g. a memory-corruption bug cannot redirect a delay-loaded call.
 fn push_delay_chunks(
     imports: &ImportTables,
     chunks: &mut IndexVec<ChunkId, Chunk>,
-) -> [ChunkId; 4] {
+    own_didat: bool,
+) -> [ChunkId; 5] {
     let d = &imports.delay;
     if d.is_empty() {
-        return [ChunkId::NONE; 4];
+        return [ChunkId::NONE; 5];
     }
-    // The IAT is written by the helper at run time: `.data`, not `.rdata`.
+    // The IATs and module handles are written by the helper at run time:
+    // `.data`, not `.rdata`. The handles stay in `.data` even when the IATs
+    // move to `.didat`, which is read-only while the helper is not running.
     [
         new_chunk(
             ChunkSource::DelayRdata,
@@ -258,7 +283,7 @@ fn push_delay_chunks(
         ),
         new_chunk(
             ChunkSource::DelayData,
-            ".data$didat",
+            if own_didat { ".didat$5" } else { ".data$didat" },
             d.data_size,
             8,
             RDATA | IMAGE_SCN_MEM_WRITE,
@@ -270,6 +295,13 @@ fn push_delay_chunks(
             d.pdata_size(),
             4,
             RDATA,
+        ),
+        new_chunk(
+            ChunkSource::DelayHandles,
+            ".data$didat",
+            d.handles_size,
+            8,
+            RDATA | IMAGE_SCN_MEM_WRITE,
         ),
     ]
     .map(|c| chunks.push(c))
@@ -341,11 +373,19 @@ fn push_safeseh_chunk(lk: &mut Linker, s: &mut SafeSeh, chunks: &mut IndexVec<Ch
 /// Groups chunks into output sections by name (after `/MERGE` and the
 /// default merges), sorts the chunks of each section, and orders the
 /// sections like link.exe. Empty sections are dropped.
+///
+/// `own_didat`: keep `.didat` (the delay IAT, see [`push_delay_chunks`]) out
+/// of `.rdata`, unless `/MERGE` says otherwise.
 fn group_sections(
     user_merges: &[(String, String)],
     chunks: &IndexVec<ChunkId, Chunk>,
+    own_didat: bool,
 ) -> Vec<OutputSection> {
     let mut merges = user_merges.to_vec();
+    if own_didat && !merges.iter().any(|(f, _)| f == ".didat") {
+        // Merging a section into itself stops the merge chain.
+        merges.push((".didat".into(), ".didat".into()));
+    }
     for (from, to) in DEFAULT_MERGES {
         if !merges.iter().any(|(f, _)| f == from) {
             merges.push((from.into(), to.into()));

@@ -84,6 +84,8 @@ pub struct ObjFile {
     /// Value of the `@feat.00` symbol (0 if absent): compiler feature bits.
     /// e.g. `0x800` = compiled with `/guard:cf` (see [`crate::guard`]).
     pub feat00: u32,
+    /// Value of the `@vol.md` symbol (0 if absent): see [`crate::volatile`].
+    pub vol_md: u32,
 }
 
 /// A function or variable imported from a DLL.
@@ -159,6 +161,10 @@ pub struct Linker {
     pub guard: Option<crate::guard::GuardTables>,
     /// x86 SafeSEH table, collected after `/OPT:REF`, taken by layout.
     pub safeseh: Option<crate::safeseh::SafeSeh>,
+    /// `/GUARDSYM` directives of the loaded objects: (symbol, suppressed).
+    pub guard_syms: Vec<(SymId, bool)>,
+    /// Volatile metadata, collected after `/OPT:REF`, taken by layout.
+    pub volatile: Option<crate::volatile::VolatileMetadata>,
     /// LLVM bitcode inputs, compiled together by [`Linker::run_lto`].
     bitcode: IndexVec<BitcodeId, crate::lto::BitcodeModule>,
     /// `LTO.dll`, loaded when the first bitcode input shows up.
@@ -217,6 +223,8 @@ impl Linker {
             forced: false,
             guard: None,
             safeseh: None,
+            guard_syms: Vec::new(),
+            volatile: None,
             bitcode: IndexVec::new(),
             lto: None,
         }

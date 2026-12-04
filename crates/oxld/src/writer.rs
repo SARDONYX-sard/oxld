@@ -394,7 +394,16 @@ fn write_into<A: Arch>(
                 }
                 ChunkSource::DelayRdata => {
                     let data_rva = layout.chunks[layout.delay_chunks[1]].rva;
-                    layout.imports.delay.write_rdata(lk, out, c.rva, data_rva);
+                    let handles_rva = layout.chunks[layout.delay_chunks[4]].rva;
+                    layout
+                        .imports
+                        .delay
+                        .write_rdata(lk, out, c.rva, data_rva, handles_rva);
+                    Ok(())
+                }
+                ChunkSource::DelayHandles => {
+                    // Set by the helper when it loads the DLL.
+                    out.fill(0);
                     Ok(())
                 }
                 ChunkSource::DelayData => {
@@ -453,12 +462,16 @@ fn write_into<A: Arch>(
                     Ok(())
                 }
                 ChunkSource::GuardTable(table) => {
-                    // Sorted RVAs, 4 bytes each; the chunk may be longer
-                    // (sized before ICF folding), the rest stays 0.
+                    // Sorted RVAs, each followed by its flag byte if entries
+                    // have one; the chunk may be longer (sized for flag bytes,
+                    // before ICF folding), the rest stays 0.
                     if let Some(g) = &layout.guard {
-                        let (slots, _) = out.as_chunks_mut::<4>();
-                        for (slot, rva) in slots.iter_mut().zip(&g.rvas[table as usize]) {
-                            *slot = rva.to_le_bytes();
+                        let slots = out.chunks_exact_mut(g.entry_size);
+                        for (slot, &rva) in slots.zip(&g.rvas[table as usize]) {
+                            slot[..4].copy_from_slice(&rva.to_le_bytes());
+                            if let Some(f) = slot.get_mut(4) {
+                                *f = g.flags(table, rva);
+                            }
                         }
                     }
                     Ok(())
@@ -471,6 +484,12 @@ fn write_into<A: Arch>(
                         for (slot, rva) in slots.iter_mut().zip(&s.rvas) {
                             *slot = rva.to_le_bytes();
                         }
+                    }
+                    Ok(())
+                }
+                ChunkSource::VolatileMetadata => {
+                    if let Some(v) = &layout.volatile {
+                        v.write(out, c.rva);
                     }
                     Ok(())
                 }

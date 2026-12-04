@@ -86,16 +86,19 @@ pub enum ChunkSource {
     /// The debug directory and CodeView record pointing at the PDB (`/DEBUG`).
     DebugDirectory,
     /// `/DELAYLOAD` tables (see [`crate::delayimp`]): read-only part
-    /// (descriptors, names), writable part (module handles, IATs), code
-    /// (load thunks, tail merges) and the tail merges' `.pdata` entries.
+    /// (descriptors, names), IATs, code (load thunks, tail merges), the
+    /// tail merges' `.pdata` entries and the module handles.
     DelayRdata,
     DelayData,
     DelayCode,
     DelayPdata,
+    DelayHandles,
     /// A Control Flow Guard table (see [`crate::guard`]).
     GuardTable(crate::guard::Table),
     /// The x86 SafeSEH handler table (see [`crate::safeseh`]).
     SafeSehTable,
+    /// Volatile metadata (see [`crate::volatile`]).
+    VolatileMetadata,
 }
 
 /// The unit of layout: a contiguous block placed in an output section.
@@ -148,8 +151,9 @@ pub struct Layout {
     pub idata_chunk: ChunkId,
     pub thunks_chunk: ChunkId,
     /// `/DELAYLOAD` chunks (`ChunkId::NONE` without delay imports), in the
-    /// order of the [`ChunkSource`] variants: read-only, data, code, pdata.
-    pub delay_chunks: [ChunkId; 4],
+    /// order of the [`ChunkSource`] variants: read-only, IATs, code, pdata,
+    /// module handles.
+    pub delay_chunks: [ChunkId; 5],
     /// Export table layout and its chunk (`ChunkId::NONE` without exports).
     pub exports: Option<ExportTable>,
     pub edata_chunk: ChunkId,
@@ -162,6 +166,7 @@ pub struct Layout {
     pub guard: Option<crate::guard::GuardTables>,
     /// x86 SafeSEH table (`None` without one).
     pub safeseh: Option<crate::safeseh::SafeSeh>,
+    pub volatile: Option<crate::volatile::VolatileMetadata>,
     /// `TimeDateStamp` of the image: seconds since 1970, or 0 with `/Brepro`.
     pub timestamp: u32,
     /// Size of all headers, rounded to `FILE_ALIGN`.

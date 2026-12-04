@@ -25,6 +25,29 @@ pub struct Directives {
     pub exports: Vec<crate::exports::ExportSpec>,
     /// `/MANIFESTDEPENDENCY:...` from `#pragma comment(linker, ...)`.
     pub manifest_dependencies: Vec<String>,
+    /// `/GUARDSYM:symbol,flags`: Control Flow Guard flags for a function.
+    pub guard_syms: Vec<GuardSym>,
+}
+
+/// One `/GUARDSYM:symbol,flags` directive. e.g. the CRT's `longjmp` object
+/// says `/GUARDSYM:longjmp,S`: even if its address is taken, `longjmp` must
+/// not be a valid indirect call target (`S` = suppressed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardSym {
+    pub symbol: String,
+    /// `S`: `IMAGE_GUARD_FLAG_FID_SUPPRESSED`.
+    pub suppressed: bool,
+}
+
+impl GuardSym {
+    /// e.g. `__except_handler4,S`. Unknown flag letters are ignored.
+    fn parse(value: &str) -> Option<Self> {
+        let (symbol, flags) = value.rsplit_once(',')?;
+        (!symbol.is_empty()).then(|| Self {
+            symbol: symbol.to_string(),
+            suppressed: flags.contains(['S', 's']),
+        })
+    }
 }
 
 impl Directives {
@@ -52,10 +75,18 @@ impl Directives {
                 "failifmismatch" => d.fail_if_mismatch.push(parse_pair("/FAILIFMISMATCH", v)?),
                 "manifestdependency" => d.manifest_dependencies.push(v.to_string()),
                 "export" => d.exports.push(crate::exports::ExportSpec::parse(v)?),
-                // TODO: /SECTION, /GUARDSYM.
-                "section" | "guardsym" | "editandcontinue" | "throwingnew" | "disallowlib"
-                | "entry" | "subsystem" | "stack" | "heap" | "release" | "incremental" | "opt"
-                | "ignore" | "cetcompat" | "inferasanlibs" | "dependentloadflag" => {}
+                "guardsym" => match GuardSym::parse(v) {
+                    Some(g) => d.guard_syms.push(g),
+                    None => diag.warn(
+                        origin,
+                        Lnk::InvalidDirective,
+                        format!("invalid directive '{arg}' encountered; ignored"),
+                    ),
+                },
+                // TODO: /SECTION.
+                "section" | "editandcontinue" | "throwingnew" | "disallowlib" | "entry"
+                | "subsystem" | "stack" | "heap" | "release" | "incremental" | "opt" | "ignore"
+                | "cetcompat" | "inferasanlibs" | "dependentloadflag" => {}
                 _ => diag.warn(
                     origin,
                     Lnk::InvalidDirective,

@@ -31,7 +31,8 @@
 //!
 //! The load config structure from the C runtime (`_load_config_used`) refers to
 //! `__guard_fids_table`, `__guard_fids_count`, `__guard_flags` etc.; the
-//! linker defines those to point at the tables it builds (sorted RVAs).
+//! linker defines those to point at the tables it builds (sorted RVAs, each
+//! followed by a flag byte if any entry has flags).
 //!
 //! Follows lld's `Writer::createGuardCFTables`.
 //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception (LLVM Project: lld/COFF/Writer.cpp)
@@ -60,6 +61,23 @@ const CF_FUNCTION_TABLE_PRESENT: u32 = 0x400;
 const CF_LONGJUMP_TABLE_PRESENT: u32 = 0x1_0000;
 /// `GuardEHContinuationTable` is valid.
 const EH_CONTINUATION_TABLE_PRESENT: u32 = 0x40_0000;
+/// The loader may keep the `/DELAYLOAD` IAT read-only.
+const PROTECT_DELAYLOAD_IAT: u32 = 0x1000;
+/// The `/DELAYLOAD` IAT is alone in its section (`.didat`).
+const DELAYLOAD_IAT_IN_ITS_OWN_SECTION: u32 = 0x2000;
+/// The function table's flag bytes can say "export suppressed".
+const CF_EXPORT_SUPPRESSION_INFO_PRESENT: u32 = 0x4000;
+/// Bits 28..31: extra bytes after each RVA in every table (the "stride").
+const CF_FUNCTION_TABLE_SIZE_SHIFT: u32 = 28;
+
+/// Bytes per table entry when an input has a `/GUARDSYM` directive (as
+/// link.exe does, even if that function is not in a table): the RVA, then
+/// one flag byte. e.g. `20 1e 00 00 01` = RVA 0x1e20, suppressed.
+/// Otherwise entries are 4-byte RVAs.
+const FLAGGED_ENTRY_SIZE: usize = 5;
+/// Entry flag (`IMAGE_GUARD_FLAG_FID_SUPPRESSED`): not a valid indirect
+/// call target, although its address is taken (dumpbin shows `S`).
+pub const FID_SUPPRESSED: u8 = 0x1;
 
 /// One table: its section name in objects, and the symbols the load config
 /// structure uses for its address and length.
@@ -124,16 +142,32 @@ pub struct GuardTables {
     pub chunks: [ChunkId; 4],
     /// Sorted, unique RVAs of each table, set by [`finalize`].
     pub rvas: [Vec<u32>; 4],
+    /// Sorted RVAs of the function table marked [`FID_SUPPRESSED`], set by [`finalize`].
+    pub suppressed: Vec<u32>,
+    /// Bytes per entry of every table (4, or 5 with flag bytes), set by [`finalize`].
+    pub entry_size: usize,
 }
 
 impl GuardTables {
-    /// Upper bound of the size of `table` in bytes (4 per RVA), for layout.
+    /// Upper bound of the size of `table` in bytes, for layout: flags are
+    /// only known after layout, so this assumes 5-byte entries.
     /// `extra`: entries added after layout (delay-load thunks).
     pub fn max_size(&self, table: Table, extra: usize) -> u32 {
         // A table has at most one entry per relocation or symbol of the
         // inputs, far below 2^30; saturate instead of wrapping regardless.
         let n = self.targets[table as usize].len().saturating_add(extra);
-        u32::try_from(n).unwrap_or(u32::MAX).saturating_mul(4)
+        u32::try_from(n)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(FLAGGED_ENTRY_SIZE as u32)
+    }
+
+    /// The flag byte of entry `rva` of `table`.
+    pub fn flags(&self, table: Table, rva: u32) -> u8 {
+        if table == Table::Fids && self.suppressed.binary_search(&rva).is_ok() {
+            FID_SUPPRESSED
+        } else {
+            0
+        }
     }
 }
 
@@ -160,6 +194,8 @@ pub fn collect(lk: &mut Linker) -> Option<GuardTables> {
         targets: Default::default(),
         chunks: [ChunkId::NONE; 4],
         rvas: Default::default(),
+        suppressed: Vec::new(),
+        entry_size: 4,
     };
     let wanted = |table: Table| match table {
         Table::Fids | Table::Iat => guard.cf,
@@ -375,10 +411,39 @@ pub fn finalize(lk: &mut Linker, layout: &Layout, t: &mut GuardTables, delay_thu
         t.rvas[table as usize] = rvas;
     }
 
+    // `/GUARDSYM:f,S` directives (e.g. the CRT's for `longjmp` and the
+    // exception handlers, which only the system calls): `f` is suppressed
+    // if its address is taken anyway, e.g. x86 `push offset
+    // __except_handler4` in the CRT's `_SEH_prolog4`.
+    let fids = &t.rvas[Table::Fids as usize];
+    let mut suppressed: Vec<u32> = lk
+        .guard_syms
+        .iter()
+        .filter(|&&(_, suppressed)| suppressed)
+        .filter_map(|&(id, _)| Target::Global(id).rva(lk, layout))
+        .filter(|rva| fids.binary_search(rva).is_ok())
+        .collect();
+    suppressed.sort_unstable();
+    suppressed.dedup();
+    t.suppressed = suppressed;
+
     let guard = lk.config.guard;
-    let mut flags = 0;
+    // With `/GUARDSYM` flags, every table gets a flag byte after each RVA.
+    t.entry_size = if lk.guard_syms.is_empty() {
+        4
+    } else {
+        FLAGGED_ENTRY_SIZE
+    };
+    // entry_size is 4 or 5: no underflow.
+    let mut flags = ((t.entry_size - 4) as u32) << CF_FUNCTION_TABLE_SIZE_SHIFT;
     if guard.cf {
-        flags |= CF_INSTRUMENTED | CF_FUNCTION_TABLE_PRESENT;
+        // link.exe sets the last three even without delay imports or exports;
+        // the delay IAT is then in `.didat` (see `layout::build`).
+        flags |= CF_INSTRUMENTED
+            | CF_FUNCTION_TABLE_PRESENT
+            | PROTECT_DELAYLOAD_IAT
+            | DELAYLOAD_IAT_IN_ITS_OWN_SECTION
+            | CF_EXPORT_SUPPRESSION_INFO_PRESENT;
     }
     if guard.longjmp {
         flags |= CF_LONGJUMP_TABLE_PRESENT;

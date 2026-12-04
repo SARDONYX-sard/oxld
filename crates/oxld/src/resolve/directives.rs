@@ -29,6 +29,10 @@ impl Linker {
         for lib in d.default_libs {
             self.request_default_lib(lib);
         }
+        for g in d.guard_syms {
+            let (id, _) = self.symtab.intern(leak(g.symbol));
+            self.guard_syms.push((id, g.suppressed));
+        }
         for sym in d.includes {
             let (id, _) = self.symtab.intern(leak(sym));
             self.roots.push(id);

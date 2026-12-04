@@ -832,6 +832,14 @@ fn compare_with_link_exe_on(target: Target, sources: &[&str], cflags: &[&str], l
             "SafeSEH handler count differs"
         );
     }
+    if ldflags.iter().any(|f| f.eq_ignore_ascii_case("/GUARD:CF")) {
+        let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(
+            guard_info(&read("ox.exe")),
+            guard_info(&read("ref.exe")),
+            "/GUARD:CF tables differ"
+        );
+    }
 
     let expected = run(&dir.path().join("ref.exe"));
     let actual = run(&dir.path().join("ox.exe"));
@@ -924,6 +932,80 @@ fn safeseh_info(image: &[u8]) -> (bool, Vec<u32>) {
     let table = file_off(table_va - image_base);
     let handlers = (0..count as usize).map(|i| u32_at(table + 4 * i)).collect();
     (no_seh, handlers)
+}
+
+/// What `/GUARD:CF` put in an image's load config structure, comparable
+/// between two links of the same program (no addresses): `GuardFlags`, the
+/// function table's flag bytes (sorted: e.g. `[0, 0, 1]` = one entry marked
+/// suppressed), the address-taken IAT and `longjmp` table lengths, and
+/// whether there is volatile metadata.
+#[derive(Debug, PartialEq, Eq)]
+struct GuardInfo {
+    flags: u32,
+    fid_flags: Vec<u8>,
+    iat_count: u64,
+    longjmp_count: u64,
+    volatile_metadata: bool,
+}
+
+fn guard_info(image: &[u8]) -> GuardInfo {
+    let u16_at = |o: usize| u16::from_le_bytes(image[o..o + 2].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(image[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(image[o..o + 8].try_into().unwrap());
+    let pe = u32_at(0x3c) as usize;
+    let opt = pe + 24;
+    let pe32 = u16_at(opt) == 0x10b;
+    let sections = opt + u16_at(pe + 20) as usize;
+    let file_off = |rva: u64| {
+        (0..u16_at(pe + 6) as usize)
+            .map(|i| sections + 40 * i)
+            .find_map(|h| {
+                let delta = rva.checked_sub(u64::from(u32_at(h + 12)))?;
+                (delta < u64::from(u32_at(h + 16)))
+                    .then(|| u32_at(h + 20) as usize + delta as usize)
+            })
+            .expect("RVA in a section")
+    };
+    // Data directory 10 = load config.
+    let (image_base, dirs) = if pe32 {
+        (u64::from(u32_at(opt + 28)), opt + 96)
+    } else {
+        (u64_at(opt + 24), opt + 112)
+    };
+    let lc = file_off(u64::from(u32_at(dirs + 10 * 8)));
+    // Field offsets of IMAGE_LOAD_CONFIG_DIRECTORY32 / 64: function table
+    // and count, GuardFlags, IAT table count, long jump table count,
+    // VolatileMetadataPointer.
+    let (ptr, table, count, flags, iat, longjmp, volatile) = if pe32 {
+        (4, 80, 84, 88, 108, 116, 160)
+    } else {
+        (8, 128, 136, 144, 168, 184, 256)
+    };
+    let word = |o: usize| {
+        if ptr == 4 {
+            u64::from(u32_at(o))
+        } else {
+            u64_at(o)
+        }
+    };
+    let flags = u32_at(lc + flags);
+    // Bits 28..31: bytes after each RVA; the first one is the flag byte.
+    let stride = 4 + (flags >> 28) as usize;
+    let n = word(lc + count) as usize;
+    let mut fid_flags = Vec::new();
+    if n > 0 && stride > 4 {
+        let t = file_off(word(lc + table) - image_base);
+        fid_flags = (0..n).map(|i| image[t + i * stride + 4]).collect();
+        fid_flags.sort_unstable();
+    }
+    GuardInfo {
+        flags,
+        fid_flags,
+        iat_count: word(lc + iat),
+        longjmp_count: word(lc + longjmp),
+        // The structure's own size says which fields it has.
+        volatile_metadata: u32_at(lc) as usize >= volatile + ptr && word(lc + volatile) != 0,
+    }
 }
 
 /// x86 SafeSEH without MSVC: an object lists its exception handler in

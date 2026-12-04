@@ -70,3 +70,27 @@ fn directives() {
     assert_eq!(d.default_libs, ["LIBCMT"]);
     assert_eq!(d.fail_if_mismatch, [("_MSC_VER".into(), "1900".into())]);
 }
+
+#[test]
+fn guardsym_directive() {
+    use super::directives::GuardSym;
+    let d = Directives::parse(
+        "longjmpc.obj",
+        "/GUARDSYM:longjmp,S /GUARDSYM:?f@@YAXXZ,",
+        &Diag::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        d.guard_syms,
+        [
+            GuardSym {
+                symbol: "longjmp".into(),
+                suppressed: true
+            },
+            GuardSym {
+                symbol: "?f@@YAXXZ".into(),
+                suppressed: false
+            },
+        ]
+    );
+}

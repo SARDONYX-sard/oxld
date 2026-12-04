@@ -65,6 +65,7 @@ mod rva_table;
 mod safeseh;
 mod symtab;
 mod typemerge;
+mod volatile;
 mod writer;
 
 use std::path::PathBuf;
@@ -210,7 +211,12 @@ fn finish<A: Arch>(mut lk: Linker, referenced: &IndexVec<SymId, bool>, mut t: Ti
     lk.build_resources(&out)?;
     lk.guard = guard::collect(&mut lk);
     lk.safeseh = safeseh::collect(&lk)?;
+    lk.volatile = volatile::collect(&lk);
     let mut layout = layout::layout::<A>(&mut lk, referenced)?;
+    if let Some(mut v) = layout.volatile.take() {
+        volatile::finalize(&lk, &layout, &mut v);
+        layout.volatile = Some(v);
+    }
     if let Some(mut g) = layout.guard.take() {
         let thunks = layout.delay_load_thunk_rvas();
         guard::finalize(&mut lk, &layout, &mut g, &thunks);

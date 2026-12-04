@@ -296,8 +296,10 @@ pub struct DelayTables {
     pub rdata_size: u32,
     pub dir_size: u32,
     unwind_off: u32,
-    /// Writable chunk size.
+    /// IAT chunk size (writable).
     pub data_size: u32,
+    /// Module handle chunk size (writable).
+    pub handles_size: u32,
     /// Code chunk size.
     pub code_size: u32,
     /// Per import: offset of its IAT slot in the writable chunk, or
@@ -315,6 +317,7 @@ impl Default for DelayTables {
             dir_size: 0,
             unwind_off: 0,
             data_size: 0,
+            handles_size: 0,
             code_size: 0,
             slot: IndexVec::default(),
         }
@@ -405,12 +408,14 @@ impl DelayTables {
         }
         t.rdata_size = off;
 
-        // Writable chunk: handles, then IATs.
+        // Writable chunks: the module handles, and the IATs.
         let mut off = 0u32;
         for d in &mut t.dlls {
             d.handle_off = off;
             off = off.saturating_add(ptr);
         }
+        t.handles_size = off;
+        let mut off = 0u32;
         for d in &mut t.dlls {
             d.iat_off = off;
             for (k, &i) in d.imports.iter().enumerate() {
@@ -469,8 +474,16 @@ impl DelayTables {
     }
 
     /// Fills the read-only chunk (`buf` = [`Self::rdata_size`] bytes at
-    /// `rva`). `data_rva` is the writable chunk's RVA.
-    pub fn write_rdata(&self, lk: &Linker, buf: &mut [u8], rva: u32, data_rva: u32) {
+    /// `rva`). `data_rva` and `handles_rva` are the IAT and module handle
+    /// chunks' RVAs.
+    pub fn write_rdata(
+        &self,
+        lk: &Linker,
+        buf: &mut [u8],
+        rva: u32,
+        data_rva: u32,
+        handles_rva: u32,
+    ) {
         // All offsets were laid out by `build` within the chunks, and chunk
         // RVAs are < SizeOfImage (u32): `wrapping_*` never wraps.
         let at = |off: u32| rva.wrapping_add(off);
@@ -486,7 +499,7 @@ impl DelayTables {
             let desc = &mut buf[e..][..DESC as usize];
             put_u32(desc, 0, 1); // Attributes: RVA-based
             put_u32(desc, 4, at(d.name_off)); // DllNameRVA
-            put_u32(desc, 8, data_rva.wrapping_add(d.handle_off)); // ModuleHandleRVA
+            put_u32(desc, 8, handles_rva.wrapping_add(d.handle_off)); // ModuleHandleRVA
             put_u32(desc, 12, data_rva.wrapping_add(d.iat_off)); // ImportAddressTableRVA
             put_u32(desc, 16, at(d.int_off)); // ImportNameTableRVA
             // Bound IAT, unload information table, time stamp: 0 (none).
@@ -517,8 +530,8 @@ impl DelayTables {
             .flat_map(move |d| (0..d.imports.len()).map(move |k| self.thunk_off(d, k)))
     }
 
-    /// Fills the writable chunk: module handles 0, and each IAT slot the
-    /// absolute address of its load thunk (code chunk at `code_rva`).
+    /// Fills the IAT chunk: each slot holds the absolute address of its
+    /// load thunk (code chunk at `code_rva`).
     pub fn write_data(&self, buf: &mut [u8], code_rva: u32, image_base: u64) {
         buf.fill(0);
         for d in &self.dlls {
