@@ -86,28 +86,14 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
 
 #### Options
 
-- Output: `/OUT` `/DLL` `/ENTRY` `/NOENTRY` `/SUBSYSTEM` `/MACHINE`
-- Exports and imports: `/EXPORT` `/DEF` `/IMPLIB` `/NOIMPLIB` `/DELAYLOAD`
-- Manifest: `/MANIFEST[:EMBED]` `/MANIFESTUAC` `/MANIFESTDEPENDENCY` `/MANIFESTFILE`
-- Image header: `/BASE` `/FIXED` `/DYNAMICBASE` `/HIGHENTROPYVA` `/NXCOMPAT`
-  `/LARGEADDRESSAWARE` `/TSAWARE` `/STACK` `/HEAP` `/VERSION` `/OSVERSION`
-  `/RELEASE` (checksum) `/CETCOMPAT` `/DEPENDENTLOADFLAG` `/FUNCTIONPADMIN`
-- Libraries and symbols: `/LIBPATH` `/DEFAULTLIB` `/NODEFAULTLIB` `/WHOLEARCHIVE`
-  `/INCLUDE` `/ALTERNATENAME` `/MERGE` `/FORCE`
-- Optimization: `/OPT:REF` `/OPT:NOREF` `/OPT:ICF` `/OPT:NOICF`
-- Security: `/GUARD:{CF|NO|LONGJMP|NOLONGJMP|EHCONT|NOEHCONT}`
-- LTO: `/OPT:LLDLTO=N` `/MLLVM` `/LTOLIBRARY`
-- Debug info: `/DEBUG` `/PDB` `/PDBALTPATH` `/MAP[:file]` `/MAPINFO:EXPORTS`
-- Diagnostics: `/VERBOSE` `/TIME` `/WX[:NO|:nnnn,...]` `/IGNORE:nnnn,...`
-- Reproducible output: `/Brepro`
-
-Unknown options print warning `LNK4044` and are ignored, like link.exe.
+See [docs/usage/options.md](docs/usage/options.md).
 
 ## Guides
 
 - [cargo (Rust)](docs/usage/cargo.md), including cross-language LTO
 - [xmake](docs/usage/xmake.md)
 - [as a Rust library](docs/usage/library.md) (in-process linking)
+- [command-line options](docs/usage/options.md)
 
 ## GitHub Action
 
