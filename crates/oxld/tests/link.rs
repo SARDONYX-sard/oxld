@@ -480,6 +480,53 @@ fn map_file() {
     assert!(dir.path().join("x.txt").exists());
 }
 
+/// `/WHOLEARCHIVE` loads library members nobody references, including one
+/// absent from the library's symbol index; the forms match link.exe's.
+#[test]
+fn whole_archive_loads_unreferenced_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xc3]);
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    write(dir.path(), "main.obj", &b.build());
+    let member = |name: &str| {
+        let mut b = ObjectBuilder::new(Machine::Amd64);
+        let t = b.add_section(".text", TEXT, &[0xc3]);
+        b.add_symbol(name, 0, t as i32, sym_class::EXTERNAL);
+        b.build()
+    };
+    let (indexed, hidden) = (member("indexed_fn"), member("hidden_fn"));
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    write(
+        dir.path(),
+        "sub/extra.lib",
+        &archive(&[
+            ("indexed.obj", &indexed, &["indexed_fn"]),
+            ("hidden.obj", &hidden, &[]),
+        ]),
+    );
+
+    let base = ["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "/MAP", "main.obj"];
+    let cases: [(&[&str], bool); 5] = [
+        (&[r"sub\extra.lib"], false),
+        (&[r"sub\extra.lib", r"/WHOLEARCHIVE:sub\extra.lib"], true),
+        // By file name, case-insensitive, `.lib` optional.
+        (&[r"sub\extra.lib", "/WHOLEARCHIVE:EXTRA"], true),
+        // Not an input: added as one (found through /LIBPATH).
+        (&["/LIBPATH:sub", "/WHOLEARCHIVE:extra.lib"], true),
+        // Every command-line library.
+        (&[r"sub\extra.lib", "/WHOLEARCHIVE"], true),
+    ];
+    for (extra, loaded) in cases {
+        let args: Vec<&str> = base.iter().chain(extra).copied().collect();
+        link_ok(dir.path(), &args);
+        let map = std::fs::read_to_string(dir.path().join("main.map")).unwrap();
+        for sym in [" indexed_fn ", " hidden_fn "] {
+            assert_eq!(map.contains(sym), loaded, "{sym:?} with {extra:?}:\n{map}");
+        }
+    }
+}
+
 #[test]
 fn undefined_export_is_lnk2001() {
     let dir = tempfile::tempdir().unwrap();

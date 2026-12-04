@@ -286,6 +286,30 @@ pub struct Config {
     /// - e.g. `/NODEFAULTLIB:libcmt` to use `msvcrt.lib` instead.
     pub no_default_libs: Vec<String>,
 
+    /// `/WHOLEARCHIVE` (no value)
+    ///
+    /// - Meaning: load every member of every library given on the command
+    ///   line, not only the members that define a needed symbol.
+    /// - Action: like [`Self::whole_archive`] for each command-line library.
+    ///   Default libraries (e.g. `LIBCMT.lib` from `.drectve`) are not
+    ///   affected (as with link.exe).
+    /// - Range: flag. Default off.
+    pub whole_archive_all: bool,
+
+    /// `/WHOLEARCHIVE:lib` (repeatable)
+    ///
+    /// - Meaning: load every member of this library, as if each were an
+    ///   object file on the command line.
+    /// - Why: normally a library member is loaded only when it defines a
+    ///   symbol that is still undefined. A member nobody references by name
+    ///   is dropped, even if it does something on its own, e.g. registers
+    ///   itself from a static constructor (`.CRT$XCU`).
+    /// - Action: the library is matched by file name, case-insensitive,
+    ///   `.lib` optional (with [`normalize_lib_name`]); if no input has
+    ///   that name, `lib` is added as an input (searched like one).
+    /// - e.g. `/WHOLEARCHIVE:build\mylib.lib`, `/WHOLEARCHIVE:mylib`.
+    pub whole_archive: Vec<PathBuf>,
+
     /// `/INCLUDE:symbol` (repeatable)
     ///
     /// - Meaning: treat `symbol` as referenced even if no code uses it.
@@ -537,6 +561,8 @@ impl Default for Config {
             libpaths: Vec::new(),
             default_libs: Vec::new(),
             no_default_libs_all: false,
+            whole_archive_all: false,
+            whole_archive: Vec::new(),
             no_default_libs: Vec::new(),
             includes: Vec::new(),
             delay_loads: Vec::new(),

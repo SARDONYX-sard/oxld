@@ -40,7 +40,20 @@ impl Linker {
         for (from, to) in std::mem::take(&mut self.config.alternate_names) {
             self.add_alternate_name(from, to);
         }
-        let inputs = std::mem::take(&mut self.config.inputs);
+        let mut inputs = std::mem::take(&mut self.config.inputs);
+        // `/WHOLEARCHIVE:lib` also adds `lib` as an input, unless it is one.
+        // e.g. `a.obj /WHOLEARCHIVE:x.lib` links like `a.obj x.lib`.
+        let whole: Vec<String> = (self.config.whole_archive.iter())
+            .map(|p| normalize_lib_name(&p.to_string_lossy()))
+            .collect();
+        for (p, name) in self.config.whole_archive.iter().zip(&whole) {
+            if !inputs
+                .iter()
+                .any(|i| normalize_lib_name(&i.to_string_lossy()) == *name)
+            {
+                inputs.push(p.clone());
+            }
+        }
         if inputs.is_empty() {
             bail!(
                 "LINK",
@@ -56,7 +69,14 @@ impl Linker {
             .map(|p| load_input(lib_dirs, p, diag))
             .collect();
         for l in loaded {
-            self.merge_loaded(l?)?;
+            let l = l?;
+            let whole_archive = matches!(&l, Loaded::Archive { path, .. }
+                if self.config.whole_archive_all
+                    || whole.contains(&normalize_lib_name(&path.to_string_lossy())));
+            self.merge_loaded(l)?;
+            if whole_archive {
+                self.queue_all_members()?;
+            }
         }
         self.config.inputs = inputs;
         if self.machine == Machine::Unknown {

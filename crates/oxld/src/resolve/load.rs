@@ -12,6 +12,7 @@ use crate::config::normalize_lib_name;
 use crate::diag::Diag;
 use crate::error::Lnk;
 use crate::error::Result;
+use crate::ids::{ArchiveId, Idx};
 use crate::symtab::SymKind;
 use crate::{bail, err};
 
@@ -229,6 +230,28 @@ impl Linker {
             ar,
             loaded: FxHashSet::default(),
         });
+    }
+
+    /// Queues every member of the archive registered last
+    /// (`/WHOLEARCHIVE`), in archive order, including members that define
+    /// no symbol at all.
+    pub(super) fn queue_all_members(&mut self) -> Result<()> {
+        let Some(archive_id) = self.archives.next_id().index().checked_sub(1) else {
+            return Ok(());
+        };
+        let archive_id = ArchiveId::from_usize(archive_id);
+        let ar = &self.archives[archive_id];
+        for m in ar.ar.members() {
+            let m = m.map_err(|e| {
+                err!(
+                    ar.path.display(),
+                    Lnk::InvalidOrCorruptFile,
+                    "invalid or corrupt file: {e}"
+                )
+            })?;
+            self.queue.push_back((archive_id, m.offset));
+        }
+        Ok(())
     }
 
     /// Loads every queued archive member.

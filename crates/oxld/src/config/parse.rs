@@ -155,6 +155,10 @@ impl Config {
                     Some(v) => c.no_default_libs.push(normalize_lib_name(v)),
                     None => c.no_default_libs_all = true,
                 },
+                "wholearchive" => match value {
+                    Some(v) => c.whole_archive.push(PathBuf::from(v)),
+                    None => c.whole_archive_all = true,
+                },
                 "include" => c.includes.push(req()?.to_string()),
                 "delayload" => {
                     // The linker also pulls in the helper (`crate::delayimp::helper`).
