@@ -1,5 +1,8 @@
 //! oxld: a link.exe-compatible PE/COFF linker, usable as a library.
 //!
+//! Linker terms used in the code (RVA, COMDAT, IAT, thunk, CFG, ...) are
+//! explained in `docs/glossary.md` at the repository root.
+//!
 //! ```no_run
 //! use std::sync::Arc;
 //!

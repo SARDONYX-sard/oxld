@@ -201,6 +201,9 @@ are skipped when Visual Studio is not installed.
   objects, archives and import objects (plus a small object builder for tests).
 - `crates/oxld`: the linker driver (`oxld.exe`).
 
+New to linkers? [docs/glossary.md](docs/glossary.md) explains the terms used
+in the code (RVA, COMDAT, IAT, thunk, CFG, ...).
+
 See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for projects that
 informed the design.
 
