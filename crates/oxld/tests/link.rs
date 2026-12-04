@@ -266,11 +266,17 @@ fn opt_icf_folds_identical_comdats() {
 
     let count =
         |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).filter(|w| *w == needle).count();
-    for (opt, copies) in [(None, 1), (Some("/OPT:NOICF"), 2), (Some("/OPT:ICF"), 1)] {
-        let mut args = vec!["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "icf.obj"];
+    for (i, (opt, copies)) in [(None, 1), (Some("/OPT:NOICF"), 2), (Some("/OPT:ICF"), 1)]
+        .into_iter()
+        .enumerate()
+    {
+        // A fresh output per run: Windows may still hold the previous exe
+        // (just run) open for a moment, which makes overwriting it flaky.
+        let out = format!("/OUT:icf{i}.exe");
+        let mut args = vec!["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "icf.obj", &out];
         args.extend(opt);
         link_ok(dir.path(), &args);
-        let exe = dir.path().join("icf.exe");
+        let exe = dir.path().join(format!("icf{i}.exe"));
         assert_eq!(run(&exe).status.code(), Some(42), "{opt:?}");
         let bytes = std::fs::read(&exe).unwrap();
         assert_eq!(
