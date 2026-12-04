@@ -1,0 +1,70 @@
+//! Tests of option parsing.
+
+use super::values::split_option;
+use super::*;
+
+#[test]
+fn options() {
+    assert_eq!(
+        split_option("-OUT:C:\\a.exe"),
+        Some(("out".into(), Some("C:\\a.exe")))
+    );
+    assert_eq!(split_option("/NoLogo"), Some(("nologo".into(), None)));
+    assert_eq!(split_option("a.obj"), None);
+    assert_eq!(normalize_lib_name("LIBCMT"), "libcmt.lib");
+    assert_eq!(normalize_lib_name("C:\\x\\Kernel32.Lib"), "kernel32.lib");
+    assert_eq!(parse_int("0x140000000"), Some(0x1_4000_0000));
+}
+
+#[test]
+fn opt_ref_default_depends_on_debug() {
+    let gc = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        Config::parse(&args, Diag::default()).unwrap().gc_sections()
+    };
+    assert!(gc(&["a.obj"]), "REF by default");
+    assert!(!gc(&["a.obj", "/DEBUG"]), "NOREF with /DEBUG");
+    assert!(gc(&["a.obj", "/DEBUG:NONE"]));
+    assert!(
+        gc(&["a.obj", "/DEBUG", "/OPT:REF,ICF"]),
+        "explicit REF wins"
+    );
+    assert!(!gc(&["a.obj", "/opt:noref"]));
+
+    let icf = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        Config::parse(&args, Diag::default()).unwrap().icf()
+    };
+    assert!(icf(&["a.obj"]), "ICF by default");
+    assert!(!icf(&["a.obj", "/DEBUG"]));
+    assert!(icf(&["a.obj", "/DEBUG", "/OPT:REF,ICF=3"]));
+    assert!(!icf(&["a.obj", "/OPT:NOICF"]));
+}
+
+#[test]
+fn delay_load_requires_the_helper_once() {
+    let args: Vec<String> = [
+        "a.obj",
+        "/DELAYLOAD:User32.dll",
+        "/delayload:user32.dll",
+        "/DELAYLOAD:x.dll",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect();
+    let c = Config::parse(&args, Diag::default()).unwrap();
+    assert_eq!(c.delay_loads, ["user32.dll", "x.dll"]);
+    assert_eq!(c.includes, ["__delayLoadHelper2"]);
+}
+
+#[test]
+fn directives() {
+    let d = Directives::parse(
+        "t.obj",
+        r#"   /DEFAULTLIB:"LIBCMT" /FAILIFMISMATCH:"_MSC_VER=1900""#,
+        &Diag::default(),
+    )
+    .unwrap();
+    assert_eq!(d.default_libs, ["LIBCMT"]);
+    assert_eq!(d.fail_if_mismatch, [("_MSC_VER".into(), "1900".into())]);
+}
