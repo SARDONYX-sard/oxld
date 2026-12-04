@@ -33,8 +33,12 @@
 //! Code outside the ranges (e.g. assembly, or objects without `@vol.md`
 //! bit 0) is treated conservatively by the emulator.
 //!
-//! Like link.exe, the structure is emitted whenever an object with
-//! `@vol.md` bit 0 contributes code, also without `/GUARD:CF`.
+//! Like link.exe, the structure is always emitted for x64 and x86, also
+//! without `/GUARD:CF` or a load config structure to point to it, and with
+//! empty tables if no object has `@vol.md` bit 0 (e.g. objects from an
+//! older compiler, or `cl` without `/volatileMetadata`).
+
+use oxld_coff::consts::Machine;
 
 use crate::arch::c_symbol;
 use crate::ids::{ChunkId, FileId, IndexVec, SectionNumber};
@@ -51,7 +55,7 @@ const VOL_MD_COMPLETE: u32 = 0x1;
 pub const CHUNK_NAME: &str = ".rdata$voltmd";
 
 /// Size of the fixed part (`IMAGE_VOLATILE_METADATA`).
-const HEADER_SIZE: u32 = 0x18;
+pub const HEADER_SIZE: u32 = 0x18;
 /// Minimum and maximum version: 3, with bit 15 set.
 const VERSION: u16 = 0x8003;
 
@@ -141,19 +145,17 @@ impl VolatileMetadata {
     }
 }
 
-/// Collects the accesses (before layout, after `/OPT:REF`). `None` if no
-/// object with metadata contributes code.
+/// Collects the accesses (before layout, after `/OPT:REF`). `None` for
+/// machines other than x64 and x86.
 pub fn collect(lk: &Linker) -> Option<VolatileMetadata> {
+    if !matches!(lk.machine, Machine::Amd64 | Machine::I386) {
+        return None;
+    }
     let mut accesses = Vec::new();
-    let mut has_code = false;
     for (fi, f) in lk.files.iter_enumerated() {
         if !has_metadata(f) {
             continue;
         }
-        has_code |= f
-            .sections
-            .iter()
-            .any(|s| s.live && is_code(s.characteristics));
         for s in &f.sections {
             // The function a `.voltbl` belongs to must be kept (the
             // `.voltbl` itself is never live: it is marked "remove").
@@ -177,7 +179,7 @@ pub fn collect(lk: &Linker) -> Option<VolatileMetadata> {
             }
         }
     }
-    has_code.then(|| VolatileMetadata {
+    Some(VolatileMetadata {
         accesses,
         range_count: 0,
         chunk: ChunkId::NONE,

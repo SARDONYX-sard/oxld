@@ -117,7 +117,9 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
         v.chunk = chunks.push(new_chunk(
             ChunkSource::VolatileMetadata,
             crate::volatile::CHUNK_NAME,
-            0, // known after `group_sections`
+            // The final size is known after `group_sections`; not 0 until
+            // then, or `group_sections` drops `.rdata` if nothing else is in it.
+            crate::volatile::HEADER_SIZE,
             4,
             RDATA,
         ));
