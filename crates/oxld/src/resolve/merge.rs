@@ -22,9 +22,17 @@ use super::{Import, Linker, ObjFile, ObjSym};
 impl Linker {
     /// Marks a symbol as referenced; if it is lazy, schedules its member for loading.
     pub(super) fn reference(&mut self, id: SymId) {
+        let name = self.symtab.get(id).name;
         if let SymKind::Lazy { archive, member } = self.symtab.get(id).kind {
             self.symtab.get_mut(id).kind = SymKind::Undefined;
-            self.queue.push_back((archive, member));
+            // A function override hook, e.g. the x64 CRT's `memcpy` calls
+            // `memcpy_$fo$`, with `/ALTERNATENAME:memcpy_$fo$=memcpy_$fo_default$`.
+            // The library's `overrides.obj` defines it (and pulls in every
+            // CPU-specific `memcpy` variant), but link.exe only loads it with
+            // `/FUNCOVERRIDE`: otherwise the alternate name is used.
+            if !name.ends_with("_$fo$") {
+                self.queue.push_back((archive, member));
+            }
         }
     }
 

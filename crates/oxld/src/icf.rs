@@ -34,7 +34,8 @@
 //!
 //! # Eligibility
 //!
-//! Live COMDAT sections holding code or initialized read-only data. Not
+//! Live COMDAT sections holding code or initialized read-only data, whose
+//! associated sections are only unwind info, debug info or CFG tables. Not
 //! writable data (two variables must stay distinct), not uninitialized data.
 //!
 //! Each round processes all groups in parallel (Jacobi style: reads the
@@ -98,6 +99,35 @@ fn compared_child(name: &str) -> bool {
     !name.starts_with(".debug") && !matches!(name, ".gfids$y" | ".giats$y" | ".gljmp$y")
 }
 
+/// Associated sections link.exe knows how to compare: unwind info, debug
+/// info and Control Flow Guard tables.
+fn known_child(name: &str) -> bool {
+    name.starts_with(".debug")
+        || matches!(
+            name,
+            ".pdata" | ".xdata" | ".gfids$y" | ".giats$y" | ".gljmp$y" | ".gehcont$y"
+        )
+}
+
+/// Per section of `f`: whether it has an associated section of another kind,
+/// which keeps link.exe from folding it (measured; lld compares it instead).
+/// e.g. the x64 CRT's `__NLG_Dispatch2` and `__NLG_Return2` are both a
+/// single `ret`, but each has empty `.gsspr$y`/`.gssep$x` children: link.exe
+/// keeps both, and so each gets its own `/GUARD:CF` table entry.
+fn pinned_parents(f: &crate::resolve::ObjFile) -> Vec<bool> {
+    let mut pinned = vec![false; f.sections.len()];
+    for s in &f.sections {
+        if s.live
+            && s.assoc_parent != u32::MAX
+            && !known_child(s.name)
+            && let Some(p) = pinned.get_mut(s.assoc_parent as usize)
+        {
+            *p = true;
+        }
+    }
+    pinned
+}
+
 /// Folds identical sections. Returns the number of sections removed.
 ///
 /// Each folded section is marked dead and recorded in `lk.icf_folds` with
@@ -111,8 +141,9 @@ pub fn fold(lk: &mut Linker) -> Result<usize> {
     let mut index: Vec<Vec<u32>> = Vec::with_capacity(lk_ro.files.len());
     for (fi, f) in lk_ro.files.iter_enumerated() {
         let mut m = vec![u32::MAX; f.sections.len()];
+        let pinned = pinned_parents(f);
         for (si, s) in f.sections.iter().enumerate() {
-            if eligible(s) {
+            if eligible(s) && !pinned[si] {
                 // < 2^32 candidates: each is a section of an input file.
                 m[si] = cands.len() as u32;
                 cands.push(Cand {

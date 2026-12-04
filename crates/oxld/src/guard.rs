@@ -39,12 +39,13 @@
 //! Follows lld's `Writer::createGuardCFTables`.
 //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception (LLVM Project: lld/COFF/Writer.cpp)
 
-use oxld_coff::consts::{IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE};
+use oxld_coff::consts::{IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, Machine, i386};
+use rustc_hash::FxHashSet;
 
 use crate::arch::c_symbol;
-use crate::ids::{ChunkId, FileId};
+use crate::ids::{ChunkId, FileId, SymId};
 use crate::layout::Layout;
-use crate::resolve::Linker;
+use crate::resolve::{Linker, ObjSym};
 use crate::rva_table::{Target, set_absolute};
 use crate::symtab::{SymKind, leak};
 
@@ -168,43 +169,51 @@ pub fn collect(lk: &mut Linker) -> Option<GuardTables> {
         Table::LongJmp => guard.longjmp,
         Table::EhCont => guard.ehcont,
     };
+    let functions = defined_functions(lk);
     for (fi, f) in lk.files.iter_enumerated() {
         if !loaded(f) {
             continue;
         }
         let target = |index: u32| Target::of(f, fi, index);
 
-        // Instrumented: the compiler listed the targets.
-        if f.feat00 & (FEAT_GUARD_CF | FEAT_GUARD_EHCONT) != 0 {
-            for sec in &f.sections {
-                let Some(table) = Table::ALL.into_iter().find(|t| t.section() == sec.name) else {
-                    continue;
-                };
-                // A table section of an inline function is an associative
-                // COMDAT: it only counts if the function was kept.
-                let parent_live = sec.assoc_parent == u32::MAX
-                    || f.sections
-                        .get(sec.assoc_parent as usize)
-                        .is_some_and(|p| p.live);
-                if !wanted(table) || !parent_live {
-                    continue;
-                }
-                let (indices, _) = sec.data.as_chunks::<4>();
-                t.targets[table as usize].extend(
-                    indices
-                        .iter()
-                        .filter_map(|b| target(u32::from_le_bytes(*b))),
-                );
+        // Instrumented: the compiler listed the targets. The two bits are
+        // separate: e.g. the x64 CRT's assembly objects have only
+        // `/guard:ehcont` (`@feat.00` = 0x4010), so their function
+        // references must still be scanned below.
+        let cf = f.feat00 & FEAT_GUARD_CF != 0;
+        let ehcont = f.feat00 & FEAT_GUARD_EHCONT != 0;
+        for sec in &f.sections {
+            let Some(table) = Table::ALL.into_iter().find(|t| t.section() == sec.name) else {
+                continue;
+            };
+            let listed = match table {
+                Table::EhCont => ehcont,
+                Table::Fids | Table::Iat | Table::LongJmp => cf,
+            };
+            // A table section of an inline function is an associative
+            // COMDAT: it only counts if the function was kept.
+            let parent_live = sec.assoc_parent == u32::MAX
+                || f.sections
+                    .get(sec.assoc_parent as usize)
+                    .is_some_and(|p| p.live);
+            if !listed || !wanted(table) || !parent_live {
+                continue;
             }
-            continue;
+            let (indices, _) = sec.data.as_chunks::<4>();
+            t.targets[table as usize].extend(
+                indices
+                    .iter()
+                    .filter_map(|b| target(u32::from_le_bytes(*b))),
+            );
         }
 
-        // Not instrumented: every function it refers to may be called indirectly.
-        if !guard.cf {
+        // Not instrumented (e.g. assembly): every function it refers to may
+        // be called indirectly.
+        if cf || !guard.cf {
             continue;
         }
-        // Per symbol-table index: whether it is a function (`typ` 0x20, the
-        // "complex type" in bits 4..6 = 2), e.g. `f` in `lea rcx, [f]`.
+        // Static functions of this object: symbol-table indices typed
+        // "function" (`typ` 0x20, the "complex type" in bits 4..6 = 2).
         let mut is_function = vec![false; f.syms.len()];
         for s in f.obj.symbols().flatten() {
             if s.typ & 0x30 == 0x20
@@ -214,16 +223,36 @@ pub fn collect(lk: &mut Linker) -> Option<GuardTables> {
             }
         }
         for (sec, h) in f.sections.iter().zip(&f.obj.sections) {
-            if !sec.live {
+            // `.pdata` (unwind info) points at every function of the object
+            // without calling it: link.exe ignores it. Data still counts:
+            // e.g. a table of function pointers in `.data` (x86 `87tran.obj`).
+            if !sec.live || sec.name == ".pdata" {
                 continue;
             }
             let Ok(relocs) = f.obj.relocations(h) else {
                 continue; // reported as corrupt when the section is written
             };
             for r in relocs {
-                if is_function.get(r.symbol_index as usize) == Some(&true)
-                    && let Some(target) = target(r.symbol_index)
-                {
+                // x86: a `call f`/`jmp f` (REL32) does not take an address;
+                // on x64 REL32 also computes addresses (`lea rcx, [rip+f]`).
+                if lk.machine == Machine::I386 && r.kind == i386::REL32 {
+                    continue;
+                }
+                let Some(target) = target(r.symbol_index) else {
+                    continue;
+                };
+                // A global counts if the object *defining* it typed it as a
+                // function (an assembly `extern f:proc` has no type), or if it
+                // is an import thunk; e.g. `lea rcx, [f]`.
+                let taken = match target {
+                    Target::Local { .. } => is_function[r.symbol_index as usize],
+                    Target::Global(id) => {
+                        let id = lk.symtab.resolve_alias(id);
+                        matches!(lk.symtab.get(id).kind, SymKind::Thunk(_))
+                            || functions.contains(&id)
+                    }
+                };
+                if taken {
                     t.targets[Table::Fids as usize].push(target);
                 }
             }
@@ -278,6 +307,26 @@ pub fn collect(lk: &mut Linker) -> Option<GuardTables> {
         }
     }
     Some(t)
+}
+
+/// Global symbols that the object defining them typed as functions (`typ`
+/// 0x20). Like lld's `maybeAddAddressTakenFunction`, which looks at the
+/// definition, not at the referencing object's declaration.
+fn defined_functions(lk: &Linker) -> FxHashSet<SymId> {
+    let mut out = FxHashSet::default();
+    for (fi, f) in lk.files.iter_enumerated() {
+        for s in f.obj.symbols().flatten() {
+            if s.typ & 0x30 != 0x20 || s.section_number <= 0 {
+                continue;
+            }
+            if let Some(&ObjSym::Global(id)) = f.syms.get(s.index as usize)
+                && matches!(lk.symtab.get(id).kind, SymKind::Defined { file, .. } if file == fi)
+            {
+                out.insert(id);
+            }
+        }
+    }
+    out
 }
 
 /// The (file, 0-based section index) a target is in, if defined in a section.
