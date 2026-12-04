@@ -160,9 +160,13 @@ if let Err(e) = result {
 }
 ```
 
-Limitations: input files stay memory-mapped (and so locked on Windows) until
-the process exits, and LLVM options for LTO are taken from the first link in
-the process that runs LTO.
+> [!WARNING]
+> Like the executable, each link deliberately leaks its memory: input files
+> stay memory-mapped (on Windows, locked against overwriting or deleting) and
+> parsed data stays allocated until the process exits, so memory grows with
+> every link in the same process. Run links in a child process if that
+> matters. LLVM options for LTO are taken from the first link in the process
+> that runs LTO.
 
 ## GitHub Action
 

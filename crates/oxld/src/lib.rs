@@ -13,6 +13,13 @@
 //! }
 //! ```
 //!
+//! <div class="warning">
+//!
+//! Every link leaks its memory and keeps its input files mapped (and, on
+//! Windows, locked) until the process exits; see [`link`].
+//!
+//! </div>
+//!
 //! # Pipeline
 //!
 //! ```text
@@ -74,8 +81,20 @@ use crate::resolve::Linker;
 /// Returns the error that stopped the link. Errors reported before it (e.g.
 /// each of several duplicate symbols) went to `handler` first.
 ///
-/// Note: input files stay memory-mapped until the process exits, and LLVM
-/// options for LTO are taken from the first link that runs LTO.
+/// # Notes
+///
+/// Each link leaks its memory on purpose, like the `oxld` executable: input
+/// files stay memory-mapped, and parsed data stays allocated, until the process
+/// exits. Freeing hundreds of thousands of small allocations would only slow the
+/// link down. When using oxld as a library this means:
+///
+/// - memory use grows with every link in the same process;
+/// - on Windows, a mapped file cannot be overwritten or deleted, so an input
+///   (e.g. an `.obj` you rebuild) stays locked until the process exits.
+///
+/// Run links that must not have these effects in a child process. Also, the LLVM
+/// options of LTO (`/OPT:LLDLTO`, `/MLLVM`) are taken from the first link in the
+/// process that runs LTO.
 pub fn link<S: AsRef<str>>(args: &[S], handler: Arc<dyn DiagnosticHandler>) -> Result<(), Error> {
     let args = args.iter().map(|a| a.as_ref().to_string()).collect();
     run(args, Diag::new(handler))
