@@ -24,11 +24,11 @@ use std::path::Path;
 use oxld_coff::bytes::{put_u16, put_u32, put_u64};
 use oxld_coff::consts::{
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
-    PE32PLUS_MAGIC, Subsystem, base_reloc, dir, dll_chars, file_chars,
+    PE32_MAGIC, PE32PLUS_MAGIC, Subsystem, base_reloc, dir, dll_chars, file_chars,
 };
 use rayon::prelude::*;
 
-use crate::arch::{Arch, RelocInput, fill_code};
+use crate::arch::{Arch, RelocInput, c_symbol, fill_code, opt_header_size};
 use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{ChunkId, FileId};
@@ -39,8 +39,11 @@ use crate::{bail, err};
 /// Fixed offsets in our header layout (see the module docs).
 const PE_SIG_OFF: usize = 0x80;
 const COFF_HDR_OFF: usize = 0x84;
-const OPT_HDR_RANGE: core::ops::Range<usize> = 0x98..0x188; // 240 bytes (PE32+)
-const SECTION_HEADERS_OFF: usize = 0x188;
+/// The optional header starts here; it is 240 bytes for PE32+ and 224 for
+/// PE32 ([`opt_header_size`]), and the section headers follow it.
+const OPT_HDR_OFF: usize = 0x98;
+/// `CheckSum` field: at the same offset in PE32 and PE32+.
+const CHECKSUM_OFF: usize = OPT_HDR_OFF + 64;
 
 // ---------------------------------------------------------------------------
 // Relocation application
@@ -205,6 +208,10 @@ pub fn build_base_relocs<A: Arch>(lk: &Linker, layout: &Layout) -> Result<Vec<u8
         })
         .collect::<Result<_>>()?;
     let mut sites: Vec<(u32, u16)> = per_chunk.into_iter().flatten().collect();
+    if let Some(ci) = layout.thunks_chunk.get() {
+        let rva = layout.chunks[ci].rva;
+        sites.extend(layout.imports.thunk_base_reloc_sites::<A>(rva));
+    }
     if !layout.delay_chunks[1].is_none() {
         let data_rva = layout.chunks[layout.delay_chunks[1]].rva;
         sites.extend(layout.imports.delay.base_reloc_sites(data_rva));
@@ -382,7 +389,9 @@ fn write_into<A: Arch>(
                 }
                 ChunkSource::Thunks => {
                     let slot = |i| layout.iat_slot_rva(i).unwrap_or(0);
-                    layout.imports.write_thunks::<A>(out, c.rva, slot);
+                    layout
+                        .imports
+                        .write_thunks::<A>(out, c.rva, layout.image_base, slot);
                     Ok(())
                 }
                 ChunkSource::DelayRdata => {
@@ -466,7 +475,7 @@ fn write_into<A: Arch>(
     // Last: the checksum covers every other byte of the file.
     if lk.config.release {
         let sum = pe_checksum(buf);
-        put_u32(&mut buf[OPT_HDR_RANGE], 64, sum);
+        put_u32(buf, CHECKSUM_OFF, sum);
     }
     Ok(guid)
 }
@@ -497,8 +506,8 @@ fn pdb_guid(lk: &Linker, layout: &Layout, buf: &mut [u8]) -> Option<[u8; 16]> {
 ///
 /// Windows verifies it only for drivers and some system DLLs.
 pub(crate) fn pe_checksum(file: &[u8]) -> u32 {
-    // The 4-byte CheckSum field: optional header + 64.
-    let skip = OPT_HDR_RANGE.start + 64..OPT_HDR_RANGE.start + 68;
+    // The 4-byte CheckSum field.
+    let skip = CHECKSUM_OFF..CHECKSUM_OFF + 4;
     let (words, rest) = file.as_chunks::<2>();
     let mut sum: u32 = 0;
     for (i, w) in words.iter().enumerate() {
@@ -567,15 +576,22 @@ fn rva_to_file_off(layout: &Layout, rva: u32) -> Option<usize> {
 fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Result<()> {
     let cfg = &lk.config;
     let nsec = layout.sections.len();
-    if headers_size(nsec as u32) > layout.headers_size {
+    let opt_size = opt_header_size::<A>();
+    if headers_size(nsec as u32, opt_size) > layout.headers_size {
         bail!("LINK", Lnk::ImageTooLarge, "too many sections ({nsec})");
     }
     buf[..0x80].copy_from_slice(&dos_header());
     buf[PE_SIG_OFF..COFF_HDR_OFF].copy_from_slice(b"PE\0\0");
 
     // --- COFF file header (20 bytes at 0x84) ---
-    let large_address_aware = cfg.large_address_aware.unwrap_or(true);
+    // 64-bit code handles addresses above 2 GiB; 32-bit code must opt in
+    // (`/LARGEADDRESSAWARE`), since it may use the top bit as a flag.
+    let pe32 = A::PTR_SIZE == 4;
+    let large_address_aware = cfg.large_address_aware.unwrap_or(!pe32);
     let mut characteristics = file_chars::EXECUTABLE_IMAGE;
+    if pe32 {
+        characteristics |= file_chars::MACHINE_32BIT;
+    }
     if large_address_aware {
         characteristics |= file_chars::LARGE_ADDRESS_AWARE;
     }
@@ -586,20 +602,21 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
         characteristics |= file_chars::RELOCS_STRIPPED;
     }
     let timestamp = layout.timestamp;
-    let coff = &mut buf[COFF_HDR_OFF..OPT_HDR_RANGE.start];
+    let coff = &mut buf[COFF_HDR_OFF..OPT_HDR_OFF];
     put_u16(coff, 0, A::MACHINE as u16); // Machine
     put_u16(coff, 2, nsec as u16); // NumberOfSections (<= 96 by spec; checked above)
     put_u32(coff, 4, timestamp); // TimeDateStamp
     put_u32(coff, 8, 0); // PointerToSymbolTable (images have no COFF symbol table)
     put_u32(coff, 12, 0); // NumberOfSymbols
-    put_u16(coff, 16, 240); // SizeOfOptionalHeader (PE32+)
+    put_u16(coff, 16, opt_size as u16); // SizeOfOptionalHeader (240 or 224)
     put_u16(coff, 18, characteristics);
 
-    // --- Optional header (PE32+, 240 bytes at 0x98) ---
+    // --- Optional header (at 0x98) ---
     let mut size_of_code = 0u32;
     let mut size_of_init = 0u32;
     let mut size_of_uninit = 0u32;
     let mut base_of_code = 0u32;
+    let mut base_of_data = 0u32;
     for s in &layout.sections {
         // saturating: these are informational totals; the image is < 2 GiB anyway.
         if s.characteristics & IMAGE_SCN_CNT_CODE != 0 {
@@ -609,6 +626,9 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
             size_of_code = size_of_code.saturating_add(s.raw_size);
         }
         if s.characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA != 0 {
+            if base_of_data == 0 {
+                base_of_data = s.rva;
+            }
             size_of_init = size_of_init.saturating_add(s.raw_size);
         }
         if s.characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0 {
@@ -625,7 +645,8 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
     let mut dllc = 0u16;
     if dynamic_base {
         dllc |= dll_chars::DYNAMIC_BASE;
-        if cfg.high_entropy_va && large_address_aware {
+        // High-entropy (64-bit) ASLR needs a 64-bit address space.
+        if cfg.high_entropy_va && large_address_aware && !pe32 {
             dllc |= dll_chars::HIGH_ENTROPY_VA;
         }
     }
@@ -639,8 +660,9 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
         dllc |= dll_chars::TERMINAL_SERVER_AWARE;
     }
 
-    let opt = &mut buf[OPT_HDR_RANGE];
-    put_u16(opt, 0, PE32PLUS_MAGIC); // Magic: 0x20B = PE32+ (64-bit)
+    let opt = &mut buf[OPT_HDR_OFF..][..opt_size as usize];
+    // Magic: 0x20B = PE32+ (64-bit), 0x10B = PE32.
+    put_u16(opt, 0, if pe32 { PE32_MAGIC } else { PE32PLUS_MAGIC });
     opt[2] = 14; // MajorLinkerVersion (mimic MSVC 14.x)
     opt[3] = 0; // MinorLinkerVersion
     put_u32(opt, 4, size_of_code); // SizeOfCode
@@ -648,7 +670,13 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
     put_u32(opt, 12, size_of_uninit); // SizeOfUninitializedData
     put_u32(opt, 16, entry_rva); // AddressOfEntryPoint (RVA)
     put_u32(opt, 20, base_of_code); // BaseOfCode
-    put_u64(opt, 24, layout.image_base); // ImageBase
+    if pe32 {
+        // PE32 splits the 8 bytes PE32+ uses for ImageBase.
+        put_u32(opt, 24, base_of_data); // BaseOfData
+        put_u32(opt, 28, layout.image_base as u32); // ImageBase (< 4 GiB for PE32)
+    } else {
+        put_u64(opt, 24, layout.image_base); // ImageBase
+    }
     put_u32(opt, 32, SECTION_ALIGN); // SectionAlignment
     put_u32(opt, 36, FILE_ALIGN); // FileAlignment
     put_u16(opt, 40, cfg.os_version.0); // MajorOperatingSystemVersion (/OSVERSION)
@@ -663,14 +691,28 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
     put_u32(opt, 64, 0); // CheckSum: filled in at the very end with /RELEASE
     put_u16(opt, 68, subsystem as u16); // Subsystem
     put_u16(opt, 70, dllc); // DllCharacteristics
-    put_u64(opt, 72, cfg.stack.0); // SizeOfStackReserve
-    put_u64(opt, 80, cfg.stack.1); // SizeOfStackCommit
-    put_u64(opt, 88, cfg.heap.0); // SizeOfHeapReserve
-    put_u64(opt, 96, cfg.heap.1); // SizeOfHeapCommit
-    put_u32(opt, 104, 0); // LoaderFlags (reserved)
-    put_u32(opt, 108, dir::COUNT as u32); // NumberOfRvaAndSizes
+    // SizeOfStackReserve, SizeOfStackCommit, SizeOfHeapReserve,
+    // SizeOfHeapCommit: pointer-sized. Then LoaderFlags (reserved) and
+    // NumberOfRvaAndSizes, followed by the data directories.
+    let sizes = [cfg.stack.0, cfg.stack.1, cfg.heap.0, cfg.heap.1];
+    let dirs_off = if pe32 {
+        for (i, v) in sizes.into_iter().enumerate() {
+            // `/STACK` and `/HEAP` values fit in 32 bits for a 32-bit image.
+            put_u32(opt, 72 + i * 4, v as u32);
+        }
+        put_u32(opt, 88, 0);
+        put_u32(opt, 92, dir::COUNT as u32);
+        96
+    } else {
+        for (i, v) in sizes.into_iter().enumerate() {
+            put_u64(opt, 72 + i * 8, v);
+        }
+        put_u32(opt, 104, 0);
+        put_u32(opt, 108, dir::COUNT as u32);
+        112
+    };
 
-    // Data directories: (RVA, size) pairs at opt[112..240].
+    // Data directories: (RVA, size) pairs at the end of the optional header.
     let mut dirs = [(0u32, 0u32); dir::COUNT];
     if let (Some(ci), Some(t)) = (layout.edata_chunk.get(), &layout.exports) {
         dirs[dir::EXPORT] = (layout.chunks[ci].rva, t.size);
@@ -702,31 +744,38 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
     if let Some(s) = layout.sections.iter().find(|s| s.name == ".reloc") {
         dirs[dir::BASERELOC] = (s.rva, s.virtual_size);
     }
-    // TLS directory: the CRT defines `_tls_used` (an IMAGE_TLS_DIRECTORY64, 40 bytes).
-    if let Some(rva) = symbol_rva(lk, layout, "_tls_used") {
-        dirs[dir::TLS] = (rva, 40);
+    // TLS directory: the CRT defines `_tls_used`, an IMAGE_TLS_DIRECTORY64
+    // (40 bytes) or IMAGE_TLS_DIRECTORY32 (24 bytes: four pointers, two u32).
+    if let Some(rva) = symbol_rva(lk, layout, &c_symbol(A::MACHINE, "_tls_used")) {
+        dirs[dir::TLS] = (rva, if pe32 { 24 } else { 40 });
     }
     // Load config: `_load_config_used` from the CRT; its first u32 is its own size.
-    if let Some(rva) = symbol_rva(lk, layout, "_load_config_used") {
+    if let Some(rva) = symbol_rva(lk, layout, &c_symbol(A::MACHINE, "_load_config_used")) {
         let off = rva_to_file_off(layout, rva);
         let size = off
             .and_then(|off| buf.get(off..off.checked_add(4)?))
             .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-        dirs[dir::LOAD_CONFIG] = (rva, size);
-        // `/DEPENDENTLOADFLAG`: IMAGE_LOAD_CONFIG_DIRECTORY64.DependentLoadFlags,
-        // a u16 at offset 78, present when the structure is at least 80 bytes.
+        // x86: link.exe records 0x40, the size of the original (Windows XP)
+        // structure, whatever the structure's own `Size` says; the loader
+        // reads the real size from the structure.
+        let dir_size = if pe32 { size.min(0x40) } else { size };
+        dirs[dir::LOAD_CONFIG] = (rva, dir_size);
+        // `/DEPENDENTLOADFLAG`: IMAGE_LOAD_CONFIG_DIRECTORY.DependentLoadFlags,
+        // a u16 at offset 78 (64-bit) or 54 (32-bit), present when the
+        // structure reaches past it.
+        let field_off = if pe32 { 54 } else { 78 };
         if let (Some(flags), Some(off)) = (cfg.dependent_load_flag, off)
-            && size >= 80
+            && size >= field_off + 2
             && let Some(field) = off
-                .checked_add(78)
+                .checked_add(field_off as usize)
                 .and_then(|o| buf.get_mut(o..o.checked_add(2)?))
         {
             field.copy_from_slice(&flags.to_le_bytes());
         }
     }
     // Data directories: 16 x (u32 RVA, u32 size) at the end of the optional header.
-    let opt = &mut buf[OPT_HDR_RANGE];
-    for (d, (rva, size)) in opt[112..].as_chunks_mut::<8>().0.iter_mut().zip(dirs) {
+    let opt = &mut buf[OPT_HDR_OFF..][..opt_size as usize];
+    for (d, (rva, size)) in opt[dirs_off..].as_chunks_mut::<8>().0.iter_mut().zip(dirs) {
         put_u32(d, 0, rva);
         put_u32(d, 4, size);
     }
@@ -734,7 +783,7 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
     // --- Section headers (40 bytes each, after the optional header) ---
     // The header area was sized for `nsec` headers (checked above), so `zip`
     // never runs out of slots before running out of sections.
-    let (headers, _) = buf[SECTION_HEADERS_OFF..].as_chunks_mut::<40>();
+    let (headers, _) = buf[OPT_HDR_OFF + opt_size as usize..].as_chunks_mut::<40>();
     for (h, s) in headers.iter_mut().zip(&layout.sections) {
         *h = section_header(s);
     }

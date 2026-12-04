@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: (C) 2026 SARDONYX
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! What differs between target machines (x64, ARM64): relocation types,
+//! What differs between target machines (x64, x86, ARM64): relocation types,
 //! the code of linker-generated stubs, padding, and table formats.
 //!
 //! # Design
@@ -35,8 +35,10 @@ use crate::error::Lnk;
 use crate::layout::Addr;
 
 mod x64;
+mod x86;
 
 pub(crate) use x64::X64;
+pub(crate) use x86::X86;
 
 /// A target machine.
 pub(crate) trait Arch: Copy + Send + Sync + 'static {
@@ -47,6 +49,15 @@ pub(crate) trait Arch: Copy + Send + Sync + 'static {
     const CODE_PAD: &'static [u8];
     /// Size of one import thunk (see [`Arch::write_import_thunk`]).
     const THUNK_SIZE: u32;
+    /// Offset in an import thunk of a 32-bit absolute address that needs a
+    /// base relocation, if any. e.g. x86 `jmp [slot VA]` stores the slot's VA.
+    const THUNK_ABS_OFFSET: Option<u32>;
+    /// Size of a pointer in the image: 8 for PE32+ (64-bit) images, 4 for
+    /// PE32. Sets the optional header format and the size of IAT entries.
+    const PTR_SIZE: u32;
+    /// `ImageBase` when `/BASE` is not given, for an EXE and a DLL.
+    const DEFAULT_BASE_EXE: u64;
+    const DEFAULT_BASE_DLL: u64;
 
     /// Width in bytes of the field relocation `kind` patches (`None` = nothing
     /// to patch, e.g. `ABSOLUTE`).
@@ -67,7 +78,23 @@ pub(crate) trait Arch: Copy + Send + Sync + 'static {
     /// Writes the import thunk at `thunk_rva` (`out` is [`Arch::THUNK_SIZE`]
     /// bytes, already filled with [`Arch::CODE_PAD`]): a jump through the
     /// IAT slot at `slot_rva`, the target of `call f` when `f` is imported.
-    fn write_import_thunk(out: &mut [u8], thunk_rva: u32, slot_rva: u32);
+    fn write_import_thunk(out: &mut [u8], thunk_rva: u32, slot_rva: u32, image_base: u64);
+}
+
+/// Size of the optional header: 240 bytes for PE32+, 224 for PE32 (4-byte
+/// `ImageBase` and stack/heap sizes, plus a `BaseOfData` field).
+pub(crate) const fn opt_header_size<A: Arch>() -> u32 {
+    if A::PTR_SIZE == 8 { 240 } else { 224 }
+}
+
+/// The symbol name a C compiler gives `name` on `machine`: x86 prefixes C
+/// names with `_` (e.g. `main` => `_main`, `__ImageBase` => `___ImageBase`);
+/// other machines use the name as is.
+pub(crate) fn c_symbol(machine: Machine, name: &str) -> String {
+    match machine {
+        Machine::I386 => format!("_{name}"),
+        _ => name.to_string(),
+    }
 }
 
 /// Fills a code area with [`Arch::CODE_PAD`]. `buf` must start at a multiple

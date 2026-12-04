@@ -113,12 +113,17 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
     let mut sections = group_sections(&lk.merges, &chunks);
 
     // 3. Assign addresses.
-    let extent = assign_addresses(&mut sections, &mut chunks, lk.config.function_pad_min)?;
+    let extent = assign_addresses(
+        &mut sections,
+        &mut chunks,
+        lk.config.function_pad_min,
+        crate::arch::opt_header_size::<A>(),
+    )?;
 
     let image_base = lk.config.image_base.unwrap_or(if lk.config.dll {
-        0x1_8000_0000
+        A::DEFAULT_BASE_DLL
     } else {
-        0x1_4000_0000
+        A::DEFAULT_BASE_EXE
     });
     Ok(Layout {
         chunks,
@@ -390,16 +395,17 @@ struct Extent {
 }
 
 /// Gives each section and chunk its RVA and file offset. `pad` is
-/// `/FUNCTIONPADMIN`. Reserves one extra section header slot for `.reloc`,
-/// which is added after layout.
+/// `/FUNCTIONPADMIN`, `opt_size` the optional header size. Reserves one extra
+/// section header slot for `.reloc`, which is added after layout.
 fn assign_addresses(
     sections: &mut [OutputSection],
     chunks: &mut IndexVec<ChunkId, Chunk>,
     pad: u32,
+    opt_size: u32,
 ) -> Result<Extent> {
     // `saturating`: a section count near u32::MAX is impossible (each needs a
     // distinct name), and saturating just yields a huge size that fails `align_u32`.
-    let headers_size = headers_size((sections.len() as u32).saturating_add(1));
+    let headers_size = headers_size((sections.len() as u32).saturating_add(1), opt_size);
     let mut rva = align_u32(headers_size, SECTION_ALIGN)?;
     let mut file_off = headers_size;
     for s in sections {

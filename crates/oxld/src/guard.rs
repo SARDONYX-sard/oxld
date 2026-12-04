@@ -374,6 +374,8 @@ pub fn finalize(lk: &mut Linker, layout: &Layout, t: &mut GuardTables, delay_thu
 
 /// Gives a linker-defined absolute symbol (e.g. `__guard_flags`) its value.
 fn set_absolute(lk: &mut Linker, name: &'static str, value: u64) {
+    // A C name: `___guard_flags` on x86.
+    let name = crate::symtab::leak(crate::arch::c_symbol(lk.machine, name));
     let (id, _) = lk.symtab.intern(name);
     let sym = lk.symtab.get_mut(id);
     if let SymKind::Absolute {

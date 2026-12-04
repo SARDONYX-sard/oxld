@@ -258,6 +258,30 @@ pub mod amd64 {
     pub const SSPAN32: u16 = 0x10;
 }
 
+/// x86 (i386) relocation types (`IMAGE_REL_I386_*`).
+///
+/// x86 has no PC-relative data addressing: code loads globals by their
+/// absolute address (`mov eax, [0x00403000]`), so most relocations are
+/// `DIR32` and need a base relocation.
+pub mod i386 {
+    /// Ignored.
+    pub const ABSOLUTE: u16 = 0x0;
+    /// 32-bit VA: `S + A`. e.g. `mov eax, [g]` or `void *p = &x;`.
+    pub const DIR32: u16 = 0x6;
+    /// 32-bit RVA: `S + A - B` ("NB" = "no base"). e.g. debug info, `.sxdata`.
+    pub const DIR32NB: u16 = 0x7;
+    /// 16-bit 1-based index of the output section containing the target. Used by debug info.
+    pub const SECTION: u16 = 0xA;
+    /// 32-bit offset of the target from the start of its output section. Used by debug info and TLS.
+    pub const SECREL: u16 = 0xB;
+    /// CLR token.
+    pub const TOKEN: u16 = 0xC;
+    /// 7-bit offset from the start of the target's section.
+    pub const SECREL7: u16 = 0xD;
+    /// 32-bit PC-relative: `S + A - (P + 4)`. e.g. `call foo` = `E8 xx xx xx xx`.
+    pub const REL32: u16 = 0x14;
+}
+
 // ---------------------------------------------------------------------------
 // PE image constants
 // ---------------------------------------------------------------------------
@@ -344,6 +368,7 @@ pub mod dir {
 pub mod base_reloc {
     /// Padding entry.
     pub const ABSOLUTE: u16 = 0;
+    /// Add the load delta to the 32-bit value at this address.
     pub const HIGHLOW: u16 = 3;
     /// Add the load delta to the 64-bit value at this address.
     pub const DIR64: u16 = 10;

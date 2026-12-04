@@ -54,9 +54,12 @@ fn characteristics_rules() {
 
 #[test]
 fn headers_fit_file_alignment() {
-    assert_eq!(headers_size(1), 0x200);
-    assert_eq!(headers_size(5), 0x400); // 0x188 + 5*40 = 0x250 => 0x400
-    assert_eq!(headers_size(5) % FILE_ALIGN, 0);
+    assert_eq!(headers_size(1, 240), 0x200);
+    assert_eq!(headers_size(5, 240), 0x400); // 0x188 + 5*40 = 0x250 => 0x400
+    assert_eq!(headers_size(5, 240) % FILE_ALIGN, 0);
+    // PE32: 0x178 + 16*40 = 0x3f8 => 0x400, where PE32+ needs 0x408 => 0x600.
+    assert_eq!(headers_size(16, 224), 0x400);
+    assert_eq!(headers_size(16, 240), 0x600);
 }
 
 #[test]

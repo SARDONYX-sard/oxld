@@ -679,44 +679,70 @@ fn unknown_option_warns_lnk4044_and_response_file_works() {
 // MSVC comparison tests
 // ---------------------------------------------------------------------------
 
+/// The machine MSVC compiles for (each has its own `vcvars*.bat`).
+#[derive(Debug, Clone, Copy)]
+enum Target {
+    X64,
+    /// x86, built by the x64-hosted cross compiler.
+    X86,
+}
+
+impl Target {
+    fn vcvars(self) -> &'static str {
+        match self {
+            Self::X64 => "vcvars64.bat",
+            Self::X86 => "vcvarsamd64_x86.bat",
+        }
+    }
+}
+
 /// Environment variables set by `vcvars64.bat`, or `None` if MSVC is not installed.
 fn msvc_env() -> Option<&'static HashMap<String, String>> {
-    static ENV: OnceLock<Option<HashMap<String, String>>> = OnceLock::new();
-    ENV.get_or_init(|| {
-        let installer = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer";
-        let vswhere = Path::new(installer).join("vswhere.exe");
-        let out = Command::new(vswhere)
-            .args([
-                "-latest",
-                "-products",
-                "*",
-                "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-            ])
-            .args(["-property", "installationPath"])
-            .output()
-            .ok()?;
-        let vs = String::from_utf8(out.stdout).ok()?.trim().to_string();
-        if vs.is_empty() {
-            return None;
-        }
-        let vcvars = Path::new(&vs).join(r"VC\Auxiliary\Build\vcvars64.bat");
-        let path = format!("{installer};{}", std::env::var("PATH").unwrap_or_default());
-        let out = Command::new("cmd")
-            .env("PATH", path)
-            // `raw_arg`: `cmd` does not understand the `\"` escaping that `arg`
-            // would apply to the quotes around a path with spaces.
-            .raw_arg(format!("/c \"\"{}\" >nul && set\"", vcvars.display()))
-            .output()
-            .ok()?;
-        let env: HashMap<String, String> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        env.contains_key("VCToolsInstallDir").then_some(env)
-    })
-    .as_ref()
+    msvc_env_for(Target::X64)
+}
+
+/// Environment variables set by the `vcvars*.bat` of `target`, or `None` if
+/// MSVC (or its tools for `target`) is not installed.
+fn msvc_env_for(target: Target) -> Option<&'static HashMap<String, String>> {
+    static ENV: [OnceLock<Option<HashMap<String, String>>>; 2] = [OnceLock::new(), OnceLock::new()];
+    ENV[target as usize]
+        .get_or_init(|| {
+            let installer = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer";
+            let vswhere = Path::new(installer).join("vswhere.exe");
+            let out = Command::new(vswhere)
+                .args([
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                ])
+                .args(["-property", "installationPath"])
+                .output()
+                .ok()?;
+            let vs = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            if vs.is_empty() {
+                return None;
+            }
+            let vcvars = Path::new(&vs)
+                .join(r"VC\Auxiliary\Build")
+                .join(target.vcvars());
+            let path = format!("{installer};{}", std::env::var("PATH").unwrap_or_default());
+            let out = Command::new("cmd")
+                .env("PATH", path)
+                // `raw_arg`: `cmd` does not understand the `\"` escaping that `arg`
+                // would apply to the quotes around a path with spaces.
+                .raw_arg(format!("/c \"\"{}\" >nul && set\"", vcvars.display()))
+                .output()
+                .ok()?;
+            let env: HashMap<String, String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            env.contains_key("VCToolsInstallDir").then_some(env)
+        })
+        .as_ref()
 }
 
 fn msvc(env: &HashMap<String, String>, dir: &Path, tool: &str, args: &[&str]) -> Output {
@@ -739,7 +765,12 @@ fn msvc(env: &HashMap<String, String>, dir: &Path, tool: &str, args: &[&str]) ->
 /// Compiles `sources` (from tests/fixtures) with `cflags`, links with link.exe
 /// and oxld (using `ldflags`), runs both, and compares exit code + stdout.
 fn compare_with_link_exe(sources: &[&str], cflags: &[&str], ldflags: &[&str]) {
-    let Some(env) = msvc_env() else {
+    compare_with_link_exe_on(Target::X64, sources, cflags, ldflags);
+}
+
+/// [`compare_with_link_exe`] for `target`.
+fn compare_with_link_exe_on(target: Target, sources: &[&str], cflags: &[&str], ldflags: &[&str]) {
+    let Some(env) = msvc_env_for(target) else {
         eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
         return;
     };
@@ -802,6 +833,38 @@ fn msvc_c_without_crt() {
         &["c_nocrt.c"],
         &["/GS-", "/O1"],
         &["/NODEFAULTLIB", "/SUBSYSTEM:CONSOLE", "kernel32.lib"],
+    );
+}
+
+/// x86: PE32 headers, `DIR32` relocations with `HIGHLOW` base relocations,
+/// 32-bit IAT entries, and `_`-prefixed C names (`_mainCRTStartup`).
+#[test]
+fn msvc_x86_c_without_crt() {
+    compare_with_link_exe_on(
+        Target::X86,
+        &["c_nocrt.c"],
+        &["/GS-", "/O1"],
+        &["/NODEFAULTLIB", "/SUBSYSTEM:CONSOLE", "kernel32.lib"],
+    );
+}
+
+#[test]
+fn msvc_x86_c_static_crt() {
+    compare_with_link_exe_on(Target::X86, &["c_crt.c"], &["/O2", "/MT"], &[]);
+}
+
+#[test]
+fn msvc_x86_c_dynamic_crt() {
+    compare_with_link_exe_on(Target::X86, &["c_crt.c"], &["/O2", "/MD"], &[]);
+}
+
+#[test]
+fn msvc_x86_cpp_static_crt() {
+    compare_with_link_exe_on(
+        Target::X86,
+        &["cpp_main.cpp", "cpp_join.cpp"],
+        &["/O2", "/EHsc", "/MT"],
+        &[],
     );
 }
 

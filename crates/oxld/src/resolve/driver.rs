@@ -7,6 +7,7 @@
 use oxld_coff::consts::{Machine, Subsystem};
 use rayon::prelude::*;
 
+use crate::arch::c_symbol;
 use crate::config::normalize_lib_name;
 use crate::error::Lnk;
 use crate::error::Result;
@@ -76,6 +77,42 @@ impl Linker {
         })
     }
 
+    /// The symbol a C function `name` compiles to on this machine, if one is
+    /// in the symbol table (defined or in a library).
+    ///
+    /// x86 decorates by calling convention, so `WinMain` may be `_WinMain`
+    /// (cdecl), `_WinMain@16` (stdcall: `@` + argument bytes) or
+    /// `@WinMain@16` (fastcall). Other machines use the plain name.
+    /// e.g. on x86 `find_c_function("WinMain")` => `Some("_WinMain@16")`.
+    fn find_c_function(&self, name: &str) -> Option<&'static str> {
+        let known = |n: &str| {
+            self.symtab
+                .find(n)
+                .is_some_and(|id| self.symtab.get(id).kind != SymKind::Undefined)
+        };
+        let plain = c_symbol(self.machine, name);
+        if known(&plain) {
+            return self.symtab.find(&plain).map(|id| self.symtab.get(id).name);
+        }
+        if self.machine != Machine::I386 {
+            return None;
+        }
+        let stdcall = format!("_{name}@");
+        let fastcall = format!("@{name}@");
+        self.symtab
+            .syms
+            .iter()
+            .filter(|s| s.kind != SymKind::Undefined)
+            .map(|s| s.name)
+            .find(|n| n.starts_with(&stdcall) || n.starts_with(&fastcall))
+    }
+
+    /// Whether a C function `name` is defined (see [`Self::find_c_function`]).
+    fn defines_c_function(&self, name: &str) -> bool {
+        self.find_c_function(name)
+            .is_some_and(|n| self.is_defined(n))
+    }
+
     /// Infers `/SUBSYSTEM` and `/ENTRY` when not given, like link.exe:
     ///
     /// - `main`/`wmain` defined => CONSOLE, entry `mainCRTStartup`/`wmainCRTStartup`
@@ -85,36 +122,54 @@ impl Linker {
     /// The CRT's `mainCRTStartup` initializes the C runtime and then calls your `main`.
     pub fn infer_entry_and_subsystem(&mut self) -> Result<()> {
         if self.config.subsystem.is_none() {
-            self.config.subsystem = Some(if self.is_defined("main") || self.is_defined("wmain") {
-                Subsystem::WindowsCui
-            } else if self.is_defined("WinMain") || self.is_defined("wWinMain") || self.config.dll {
-                Subsystem::WindowsGui
-            } else if self.config.entry.is_some() {
-                self.config.diag.warn(
-                    "LINK",
-                    Lnk::NoSubsystem,
-                    "no subsystem specified; CONSOLE assumed",
-                );
-                Subsystem::WindowsCui
-            } else {
-                bail!(
-                    "LINK",
-                    Lnk::EntryPointMustBeDefined,
-                    "entry point must be defined"
-                );
-            });
+            self.config.subsystem = Some(
+                if self.defines_c_function("main") || self.defines_c_function("wmain") {
+                    Subsystem::WindowsCui
+                } else if self.defines_c_function("WinMain")
+                    || self.defines_c_function("wWinMain")
+                    || self.config.dll
+                {
+                    Subsystem::WindowsGui
+                } else if self.config.entry.is_some() {
+                    self.config.diag.warn(
+                        "LINK",
+                        Lnk::NoSubsystem,
+                        "no subsystem specified; CONSOLE assumed",
+                    );
+                    Subsystem::WindowsCui
+                } else {
+                    bail!(
+                        "LINK",
+                        Lnk::EntryPointMustBeDefined,
+                        "entry point must be defined"
+                    );
+                },
+            );
         }
+        // Entry names are C names: `mainCRTStartup` is `_mainCRTStartup` on x86.
         let entry = match &self.config.entry {
-            Some(e) => e.clone(),
+            // e.g. `/ENTRY:start` => `_start` on x86, or `_start@4` if only
+            // a stdcall `start` exists.
+            Some(e) => self
+                .find_c_function(e)
+                .map_or_else(|| c_symbol(self.machine, e), str::to_string),
+            // The CRT's DLL entry is `BOOL WINAPI _DllMainCRTStartup(HINSTANCE,
+            // DWORD, LPVOID)`: stdcall with 12 bytes of arguments.
+            None if self.config.dll && self.machine == Machine::I386 => {
+                "__DllMainCRTStartup@12".into()
+            }
             None if self.config.dll => "_DllMainCRTStartup".into(),
-            None => match self.config.subsystem {
-                Some(Subsystem::WindowsGui) if self.is_defined("wWinMain") => {
-                    "wWinMainCRTStartup".into()
-                }
-                Some(Subsystem::WindowsGui) => "WinMainCRTStartup".into(),
-                _ if self.is_defined("wmain") => "wmainCRTStartup".into(),
-                _ => "mainCRTStartup".into(),
-            },
+            None => c_symbol(
+                self.machine,
+                match self.config.subsystem {
+                    Some(Subsystem::WindowsGui) if self.defines_c_function("wWinMain") => {
+                        "wWinMainCRTStartup"
+                    }
+                    Some(Subsystem::WindowsGui) => "WinMainCRTStartup",
+                    _ if self.defines_c_function("wmain") => "wmainCRTStartup",
+                    _ => "mainCRTStartup",
+                },
+            ),
         };
         // `/NOENTRY` (DLLs only): AddressOfEntryPoint stays 0.
         if !(self.config.no_entry && self.config.dll) {
@@ -136,7 +191,9 @@ impl Linker {
         // object references it: the loader reads it from the data directory,
         // and security features such as /GS and CFG depend on it.
         // Unlike `/INCLUDE`, a missing `_load_config_used` is not an error.
-        let (id, _) = self.symtab.intern("_load_config_used");
+        let (id, _) = self
+            .symtab
+            .intern(leak(c_symbol(self.machine, "_load_config_used")));
         if matches!(self.symtab.get(id).kind, SymKind::Lazy { .. }) {
             self.roots.push(id);
             self.reference(id);
@@ -149,7 +206,9 @@ impl Linker {
     /// e.g. the CRT's load-config structure refers to `__guard_flags`; without
     /// Control Flow Guard the linker defines it as 0.
     pub fn define_linker_symbols(&mut self) {
-        let (id, _) = self.symtab.intern("__ImageBase");
+        let (id, _) = self
+            .symtab
+            .intern(leak(c_symbol(self.machine, "__ImageBase")));
         if matches!(
             self.symtab.get(id).kind,
             SymKind::Undefined | SymKind::Lazy { .. }
@@ -168,8 +227,16 @@ impl Linker {
             "__guard_eh_cont_table",
             "__enclave_config",
             "__dynamic_value_reloc_table",
-        ] {
-            let (id, _) = self.symtab.intern(name);
+        ]
+        .into_iter()
+        // x86 only: the SafeSEH table of valid exception handlers (none yet).
+        .chain(
+            (self.machine == Machine::I386)
+                .then_some(["__safe_se_handler_table", "__safe_se_handler_count"])
+                .into_iter()
+                .flatten(),
+        ) {
+            let (id, _) = self.symtab.intern(leak(c_symbol(self.machine, name)));
             if matches!(
                 self.symtab.get(id).kind,
                 SymKind::Undefined | SymKind::Lazy { .. }

@@ -124,11 +124,11 @@ impl Linker {
             return Ok(());
         }
         if self.machine == Machine::Unknown {
-            if m != Machine::Amd64 {
+            if !matches!(m, Machine::Amd64 | Machine::I386) {
                 bail!(
                     display,
                     Lnk::MachineConflict,
-                    "machine type {} is not supported yet (only X64)",
+                    "machine type {} is not supported yet (only X64 and X86)",
                     m.name()
                 );
             }

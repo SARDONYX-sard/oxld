@@ -52,8 +52,6 @@ use crate::symtab::SymKind;
 /// they do not get a newtype; `u32::MAX` can never be a valid in-chunk offset).
 pub const NO_OFFSET: u32 = u32::MAX;
 
-/// Size of one IAT/ILT entry on 64-bit targets.
-const PTR: u32 = 8;
 /// Size of one Import Directory Table entry.
 const IDT_ENTRY: u32 = 20;
 
@@ -75,6 +73,8 @@ pub struct ImportTables {
     pub thunk_off: IndexVec<ImportId, u32>,
     /// Total size of the thunk chunk.
     pub thunks_size: u32,
+    /// Size of one IAT/ILT entry: the target's pointer size (8 or 4).
+    pub ptr_size: u32,
     /// Imports of `/DELAYLOAD` DLLs (not in the tables above, except for
     /// their `jmp [__imp_X]` thunks).
     pub delay: DelayTables,
@@ -112,7 +112,7 @@ impl ImportTables {
             v.push((format!("__IMPORT_DESCRIPTOR_{stem}"), idt_entry(k)));
             let null = d
                 .iat_off
-                .wrapping_add((d.imports.len() as u32).wrapping_mul(PTR));
+                .wrapping_add((d.imports.len() as u32).wrapping_mul(self.ptr_size));
             v.push((format!("{stem}_NULL_THUNK_DATA"), null));
         }
         if !self.dlls.is_empty() {
@@ -132,6 +132,7 @@ impl ImportTables {
         let mut t = Self {
             iat_slot: IndexVec::from_vec(vec![NO_OFFSET; n]),
             thunk_off: IndexVec::from_vec(vec![NO_OFFSET; n]),
+            ptr_size: A::PTR_SIZE,
             ..Self::default()
         };
 
@@ -205,12 +206,13 @@ impl ImportTables {
         // program), so plain `u32` arithmetic is safe; `saturating_*` is used
         // so that a pathological input produces a too-large size that fails a
         // later bound check instead of wrapping to a small, overlapping layout.
+        let ptr = t.ptr_size;
         let mut off = 0u32;
         let entries = |d: &DllImports| (d.imports.len() as u32).saturating_add(1); // + null terminator
         t.iat_off = off;
         for d in &mut t.dlls {
             d.iat_off = off;
-            off = off.saturating_add(entries(d).saturating_mul(PTR));
+            off = off.saturating_add(entries(d).saturating_mul(ptr));
         }
         t.iat_size = off.saturating_sub(t.iat_off);
 
@@ -222,7 +224,7 @@ impl ImportTables {
 
         for d in &mut t.dlls {
             d.ilt_off = off;
-            off = off.saturating_add(entries(d).saturating_mul(PTR));
+            off = off.saturating_add(entries(d).saturating_mul(ptr));
         }
 
         // Hint/Name entries: u16 hint + name + NUL, padded to an even size.
@@ -248,7 +250,7 @@ impl ImportTables {
         for d in &t.dlls {
             for (k, &i) in d.imports.iter().enumerate() {
                 // `k < imports.len()`, and the IAT layout above fit in u32, so no overflow.
-                t.iat_slot[i] = d.iat_off.wrapping_add((k as u32).wrapping_mul(PTR));
+                t.iat_slot[i] = d.iat_off.wrapping_add((k as u32).wrapping_mul(ptr));
             }
         }
         Ok(t)
@@ -274,8 +276,10 @@ impl ImportTables {
 
             for (j, &i) in d.imports.iter().enumerate() {
                 let imp = &lk.imports[i];
+                // Import by ordinal: the top bit of the entry is set.
+                let ordinal_flag = 1u64 << (self.ptr_size * 8 - 1);
                 let entry: u64 = match d.hint_name_off[j] {
-                    NO_OFFSET => (1u64 << 63) | imp.ordinal_or_hint as u64, // import by ordinal
+                    NO_OFFSET => ordinal_flag | imp.ordinal_or_hint as u64,
                     hn => {
                         let name = imp.name.unwrap_or_default().as_bytes();
                         let (hint, rest) = buf[hn as usize..].split_at_mut(2);
@@ -285,9 +289,16 @@ impl ImportTables {
                     }
                 };
                 // Before loading, the IAT holds the same values as the ILT.
-                let slot = (j as u32).wrapping_mul(PTR);
-                put_u64(buf, d.ilt_off.wrapping_add(slot) as usize, entry);
-                put_u64(buf, d.iat_off.wrapping_add(slot) as usize, entry);
+                let slot = (j as u32).wrapping_mul(self.ptr_size);
+                for table in [d.ilt_off, d.iat_off] {
+                    let at = table.wrapping_add(slot) as usize;
+                    if self.ptr_size == 8 {
+                        put_u64(buf, at, entry);
+                    } else {
+                        // PE32: the ordinal flag is bit 31 and RVAs fit in 32 bits.
+                        put_u32(buf, at, entry as u32);
+                    }
+                }
             }
             let n = d.name_off as usize;
             buf[n..][..d.name.len()].copy_from_slice(d.name.as_bytes());
@@ -302,6 +313,7 @@ impl ImportTables {
         &self,
         buf: &mut [u8],
         thunks_rva: u32,
+        image_base: u64,
         slot_rva: impl Fn(ImportId) -> u32,
     ) {
         fill_code::<A>(buf);
@@ -312,8 +324,26 @@ impl ImportTables {
             // In-chunk offset: the chunk is part of the image (< 2 GiB), no wrap.
             let thunk_rva = thunks_rva.wrapping_add(off);
             let t = &mut buf[off as usize..][..A::THUNK_SIZE as usize];
-            A::write_import_thunk(t, thunk_rva, slot_rva(i));
+            A::write_import_thunk(t, thunk_rva, slot_rva(i), image_base);
         }
+    }
+
+    /// Base relocation sites in the thunk chunk at `thunks_rva`: one per
+    /// thunk on machines whose thunk stores an absolute address (x86
+    /// `jmp [slot VA]`), none on x64.
+    pub fn thunk_base_reloc_sites<A: Arch>(&self, thunks_rva: u32) -> Vec<(u32, u16)> {
+        let Some(at) = A::THUNK_ABS_OFFSET else {
+            return Vec::new();
+        };
+        self.thunk_off
+            .iter()
+            .filter(|&&off| off != NO_OFFSET)
+            // In-image offsets (< 2 GiB): no wrap.
+            .map(|&off| {
+                let rva = thunks_rva.wrapping_add(off).wrapping_add(at);
+                (rva, oxld_coff::consts::base_reloc::HIGHLOW)
+            })
+            .collect()
     }
 }
 
@@ -337,6 +367,7 @@ mod tests {
         let t = ImportTables {
             dlls: vec![dll("KERNEL32.dll", 2, 0), dll("ucrtbase.dll", 1, 24)],
             idt_off: 40,
+            ptr_size: 8,
             ..ImportTables::default()
         };
         let names: Vec<(String, u32)> = t.table_symbols();

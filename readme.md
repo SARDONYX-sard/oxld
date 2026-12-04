@@ -8,7 +8,9 @@ Oxidize + ld = **oxld**: a fast, `link.exe`-compatible PE/COFF linker written in
 > line tables, inline sites and merged type information (from `/Z7`
 > objects and `/Zi` type server PDBs). LLVM bitcode inputs (`clang-cl -flto`,
 > `rustc -Clinker-plugin-lto`) are link-time optimized through LLVM's
-> `LTO.dll`. Non-x64 targets are not implemented yet.
+> `LTO.dll`. x86 console programs (C, C++ with exceptions, static or
+> dynamic CRT) link and run too; x86 SafeSEH tables, DLLs, `/DELAYLOAD`
+> and `/GUARD` are not done yet. ARM64 is not implemented yet.
 
 ## Usage
 
@@ -66,6 +68,7 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
 #### Output
 
 - x64 PE32+ executables and DLLs
+- x86 PE32 executables (`_`-prefixed C names, `DIR32`/`HIGHLOW` relocations)
 - exports (`.edata`, forwarders, ordinals) and import libraries (`/IMPLIB`)
 - imports (`.idata` + thunks) and delay-loaded imports (`/DELAYLOAD`)
 - base relocations (ASLR), TLS and load-config directories, sorted `.pdata`

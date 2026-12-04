@@ -135,7 +135,10 @@ pub fn mark_live(lk: &mut Linker) -> Result<IndexVec<SymId, bool>> {
     }
     let mut root_syms: Vec<SymId> = lk_ro.roots.clone();
     for name in ["_tls_used", "_load_config_used"] {
-        if let Some(id) = lk_ro.symtab.find(name) {
+        if let Some(id) = lk_ro
+            .symtab
+            .find(&crate::arch::c_symbol(lk_ro.machine, name))
+        {
             root_syms.push(id);
         }
     }

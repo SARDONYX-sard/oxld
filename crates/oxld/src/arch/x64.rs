@@ -17,6 +17,12 @@ impl Arch for X64 {
     const CODE_PAD: &'static [u8] = &[0xcc]; // int3
     /// `FF 25 <disp32>` (6 bytes), padded to 8 with `int3`.
     const THUNK_SIZE: u32 = 8;
+    /// The thunk is RIP-relative: nothing to relocate.
+    const THUNK_ABS_OFFSET: Option<u32> = None;
+    const PTR_SIZE: u32 = 8;
+    /// Above 4 GiB, so that code assuming 32-bit pointers fails early.
+    const DEFAULT_BASE_EXE: u64 = 0x1_4000_0000;
+    const DEFAULT_BASE_DLL: u64 = 0x1_8000_0000;
 
     fn reloc_width(kind: u16) -> Option<usize> {
         match kind {
@@ -92,7 +98,7 @@ impl Arch for X64 {
     /// `FF 25 <disp32>` = `jmp qword ptr [rip + disp32]`, where
     /// `disp32 = IAT slot RVA - (thunk RVA + 6)` (RIP points past the 6-byte
     /// instruction).
-    fn write_import_thunk(out: &mut [u8], thunk_rva: u32, slot_rva: u32) {
+    fn write_import_thunk(out: &mut [u8], thunk_rva: u32, slot_rva: u32, _image_base: u64) {
         // wrapping: the displacement is a two's-complement 32-bit value; the
         // whole image is < 2 GiB, so it always fits.
         let disp = slot_rva.wrapping_sub(thunk_rva.wrapping_add(6));
@@ -131,7 +137,7 @@ mod tests {
     fn x64_import_thunk() {
         let mut t = [0xcc; 8];
         // Thunk at 0x1000, slot at 0x3000: disp = 0x3000 - 0x1006 = 0x1ffa.
-        X64::write_import_thunk(&mut t, 0x1000, 0x3000);
+        X64::write_import_thunk(&mut t, 0x1000, 0x3000, BASE);
         assert_eq!(t, [0xff, 0x25, 0xfa, 0x1f, 0, 0, 0xcc, 0xcc]);
     }
 

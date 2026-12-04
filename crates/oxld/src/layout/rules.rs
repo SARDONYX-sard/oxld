@@ -88,14 +88,14 @@ pub(super) fn add_u32(a: u32, b: u32) -> Result<u32> {
 }
 
 /// Size of everything before the first section's data:
-/// DOS header + stub (0x80) + "PE\0\0" (4) + COFF header (20) + optional header (240)
-/// + 40 bytes per section header.
-pub fn headers_size(num_sections: u32) -> u32 {
+/// DOS header + stub (0x80) + "PE\0\0" (4) + COFF header (20) + optional header
+/// (`opt_size`: 240 for PE32+, 224 for PE32) + 40 bytes per section header.
+pub fn headers_size(num_sections: u32, opt_size: u32) -> u32 {
     // Small constants only (num_sections <= 96 by spec), cannot overflow.
     let raw = 0x80u32
         .wrapping_add(4)
         .wrapping_add(20)
-        .wrapping_add(240)
+        .wrapping_add(opt_size)
         .wrapping_add(num_sections.wrapping_mul(40));
     // align: `raw` is tiny, so `checked`/`wrapping` distinctions do not matter here.
     raw.wrapping_add(FILE_ALIGN - 1) & !(FILE_ALIGN - 1)

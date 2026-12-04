@@ -76,7 +76,7 @@ pub use crate::error::{Error, Lnk};
 
 use oxld_coff::consts::Machine;
 
-use crate::arch::{Arch, X64};
+use crate::arch::{Arch, X64, X86};
 use crate::config::Config;
 use crate::diag::Diag;
 use crate::error::Result;
@@ -159,8 +159,10 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
     let mut t = Timer::new(config.time.then(|| config.diag.clone()));
 
     let mut lk = Linker::new(config);
-    lk.define_linker_symbols();
     lk.add_inputs()?;
+    // After the inputs: the names depend on the machine they target
+    // (`__ImageBase` is `___ImageBase` on x86).
+    lk.define_linker_symbols();
     t.phase("read inputs");
     lk.infer_entry_and_subsystem()?;
     lk.resolve()?;
@@ -190,6 +192,17 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
     // the remaining phases compiled for it (see `arch`).
     match lk.machine {
         Machine::Amd64 => finish::<X64>(lk, &referenced, t),
+        Machine::I386 => {
+            // Not ported to x86 yet: their stubs and symbol names differ.
+            if !lk.config.delay_loads.is_empty() || lk.config.guard.enabled() {
+                crate::bail!(
+                    "LINK",
+                    Lnk::MachineConflict,
+                    "/DELAYLOAD and /GUARD are not supported for X86 yet"
+                );
+            }
+            finish::<X86>(lk, &referenced, t)
+        }
         m => crate::bail!(
             "LINK",
             Lnk::MachineConflict,

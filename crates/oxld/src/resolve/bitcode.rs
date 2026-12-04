@@ -101,7 +101,7 @@ impl Linker {
         }
         // Read by the linker or the loader, not by code.
         for name in ["_tls_used", "_load_config_used"] {
-            if let Some(id) = self.symtab.find(name) {
+            if let Some(id) = self.symtab.find(&crate::arch::c_symbol(self.machine, name)) {
                 keep[id.index()] = true;
             }
         }
