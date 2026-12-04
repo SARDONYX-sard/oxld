@@ -14,6 +14,7 @@
 //! `a.obj "dir with space\b.obj"` => `["a.obj", "dir with space\\b.obj", "/OUT:app.exe"]`.
 
 use crate::bail;
+use crate::error::Lnk;
 use crate::error::Result;
 
 /// Expands `LINK`/`_LINK_` and `@response` files.
@@ -36,11 +37,19 @@ fn expand_into(args: Vec<String>, out: &mut Vec<String>, depth: u32) -> Result<(
             continue;
         };
         if depth > 32 {
-            bail!("LINK", 1104, "response file nesting too deep: '{path}'");
+            bail!(
+                "LINK",
+                Lnk::CannotOpenFile,
+                "response file nesting too deep: '{path}'"
+            );
         }
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
-            Err(e) => bail!("LINK", 1104, "cannot open file '{path}': {e}"),
+            Err(e) => bail!(
+                "LINK",
+                Lnk::CannotOpenFile,
+                "cannot open file '{path}': {e}"
+            ),
         };
         expand_into(tokenize(&decode_text(&bytes)), out, depth + 1)?;
     }

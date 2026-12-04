@@ -43,6 +43,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::error::Lnk;
 use crate::ids::{FileId, Idx};
 use crate::pdb::{cstr_at, hash_v1, rd16, rd32, wr16, wr32};
 use crate::resolve::Linker;
@@ -768,7 +769,7 @@ pub(crate) fn merge(lk: &Linker) -> MergedTypes {
                     let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
                     let (code, msg) = if *why == "not found" {
                         (
-                            4099,
+                            Lnk::PdbNotFound,
                             format!(
                                 "PDB '{file}' was not found with '{obj}' or at '{}'; linking object as if no debug info",
                                 path.display()
@@ -776,7 +777,7 @@ pub(crate) fn merge(lk: &Linker) -> MergedTypes {
                         )
                     } else {
                         (
-                            4204,
+                            Lnk::PdbMissingDebugInfo,
                             format!(
                                 "'{}' is missing debugging information for referencing module ({why}); linking object as if no debug info",
                                 path.display()

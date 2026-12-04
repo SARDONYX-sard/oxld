@@ -37,6 +37,7 @@ use oxld_coff::consts::{
 };
 use rustc_hash::FxHashMap;
 
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::exports::ExportTable;
 use crate::ids::{ChunkId, FileId, Idx, ImportId, IndexVec, SectionNumber, SymId};
@@ -201,10 +202,13 @@ pub fn scan_references(lk: &mut Linker) -> Result<IndexVec<SymId, bool>> {
                     continue;
                 }
                 let hdr = &f.obj.sections[si];
-                let relocs = f
-                    .obj
-                    .relocations(hdr)
-                    .map_err(|e| err!(f.name, 1107, "invalid or corrupt file: {e}"))?;
+                let relocs = f.obj.relocations(hdr).map_err(|e| {
+                    err!(
+                        f.name,
+                        Lnk::InvalidOrCorruptFile,
+                        "invalid or corrupt file: {e}"
+                    )
+                })?;
                 for r in relocs {
                     let Some(ObjSym::Global(id)) = f.syms.get(r.symbol_index as usize).copied()
                     else {
@@ -248,22 +252,31 @@ pub fn scan_references(lk: &mut Linker) -> Result<IndexVec<SymId, bool>> {
         for &(id, file) in &list {
             let name = lk.symtab.get(id).name;
             let e = if file.is_none() {
-                err!("LINK", 2001, "unresolved external symbol {name}")
+                err!(
+                    "LINK",
+                    Lnk::UnresolvedExternal,
+                    "unresolved external symbol {name}"
+                )
             } else {
                 err!(
                     lk.files[file].name,
-                    2019,
+                    Lnk::UnresolvedExternalReferenced,
                     "unresolved external symbol {name} referenced"
                 )
             };
-            if lk.config.force {
-                lk.config.diag.warn(&e.origin, 4006, &e.message);
-            } else {
-                lk.config.diag.error(&e);
-            }
+            // Reported as an error even with /FORCE (like link.exe), which
+            // only lets the link continue and adds LNK4088 at the end.
+            lk.config.diag.error(&e);
         }
-        if !lk.config.force {
-            bail!("LINK", 1120, "{} unresolved externals", list.len());
+        if lk.config.force {
+            lk.forced = true;
+        } else {
+            bail!(
+                "LINK",
+                Lnk::UnresolvedExternals,
+                "{} unresolved externals",
+                list.len()
+            );
         }
     }
     Ok(referenced)
@@ -326,7 +339,7 @@ fn align_u32(v: u32, align: u32) -> Result<u32> {
         Some(x) if x < MAX_IMAGE_SIZE => Ok(x as u32),
         _ => bail!(
             "LINK",
-            1248,
+            Lnk::ImageTooLarge,
             "image size exceeds maximum allowable size ({MAX_IMAGE_SIZE:#x})"
         ),
     }
@@ -338,7 +351,7 @@ fn add_u32(a: u32, b: u32) -> Result<u32> {
         Some(x) if (x as u64) < MAX_IMAGE_SIZE => Ok(x),
         _ => bail!(
             "LINK",
-            1248,
+            Lnk::ImageTooLarge,
             "image size exceeds maximum allowable size ({MAX_IMAGE_SIZE:#x})"
         ),
     }
@@ -515,7 +528,7 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         }) {
             bail!(
                 f.name,
-                1123,
+                Lnk::CoffConversionFailed,
                 "resources in an object file (.rsrc) cannot be combined with .res files or /MANIFEST:EMBED"
             );
         }
@@ -763,7 +776,8 @@ impl Layout {
         if data.is_empty() {
             return Ok(());
         }
-        let size = u32::try_from(data.len()).map_err(|_| err!("LINK", 1248, ".reloc too large"))?;
+        let size = u32::try_from(data.len())
+            .map_err(|_| err!("LINK", Lnk::ImageTooLarge, ".reloc too large"))?;
         let rva = self.next_rva();
         let raw_size = align_u32(size, FILE_ALIGN)?;
         self.sections.push(OutputSection {

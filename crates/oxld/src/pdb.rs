@@ -61,6 +61,7 @@ use oxld_coff::consts::IMAGE_SCN_CNT_CODE;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{ChunkId, Idx};
 use crate::layout::{Addr, ChunkSource, Layout};
@@ -134,7 +135,7 @@ pub(crate) fn cstr_at(b: &[u8], off: usize) -> &[u8] {
 
 /// A length as u32. PDB sizes are 32-bit; anything over 4 GiB cannot be stored.
 fn len32(n: usize) -> Result<u32> {
-    u32::try_from(n).map_err(|_| err!("LINK", 1201, "PDB stream larger than 4 GiB"))
+    u32::try_from(n).map_err(|_| err!("LINK", Lnk::PdbWrite, "PDB stream larger than 4 GiB"))
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +420,7 @@ fn write_msf(streams: &[Vec<u8>]) -> Result<Vec<u8>> {
             v.push(next);
             next = next
                 .checked_add(1)
-                .ok_or_else(|| err!("LINK", 1201, "PDB too large"))?;
+                .ok_or_else(|| err!("LINK", Lnk::PdbWrite, "PDB too large"))?;
         }
         Ok(v)
     };
@@ -443,14 +444,18 @@ fn write_msf(streams: &[Vec<u8>]) -> Result<Vec<u8>> {
     // The super block points at one "block map" block listing the directory's
     // blocks: up to 1024 of them = a 4 MiB directory = ~1M blocks of data.
     if dir_blocks.len() > BLOCK / 4 {
-        bail!("LINK", 1201, "PDB too large (stream directory over 4 MiB)");
+        bail!(
+            "LINK",
+            Lnk::PdbWrite,
+            "PDB too large (stream directory over 4 MiB)"
+        );
     }
     let map_block = alloc(1)?[0];
     let num_blocks = next;
 
     let total = (num_blocks as usize)
         .checked_mul(BLOCK)
-        .ok_or_else(|| err!("LINK", 1201, "PDB too large"))?;
+        .ok_or_else(|| err!("LINK", Lnk::PdbWrite, "PDB too large"))?;
     let mut file = vec![0u8; total];
     let mut put = |blocks: &[u32], data: &[u8]| {
         for (&b, piece) in blocks.iter().zip(data.chunks(BLOCK)) {
@@ -1275,7 +1280,11 @@ fn build_module(
                 .checked_add(len as usize)
                 .and_then(|e| data.get(start..e))
             else {
-                bail!(f.name, 1318, "corrupt .debug$S subsection at {off:#x}");
+                bail!(
+                    f.name,
+                    Lnk::PdbUnexpected,
+                    "corrupt .debug$S subsection at {off:#x}"
+                );
             };
             if kind & DEBUG_S_IGNORE == 0 {
                 subsections.push((kind, body.to_vec()));
@@ -1822,7 +1831,11 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
         return Ok(());
     };
     if lk.files.len() >= 0xFFFF {
-        bail!("LINK", 1201, "too many object files for a PDB (max 65534)");
+        bail!(
+            "LINK",
+            Lnk::PdbWrite,
+            "too many object files for a PDB (max 65534)"
+        );
     }
     let ctx = RelocCtx { lk, layout };
 
@@ -1841,7 +1854,7 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
                 // Bad debug info must not fail the link (link.exe: LNK4099-like warning).
                 lk.config.diag.warn(
                     &e.origin,
-                    4099,
+                    Lnk::PdbNotFound,
                     format_args!("debug info ignored: {}", e.message),
                 );
                 let (name, obj_name) = module_names(&lk.files[fi].name);
@@ -1959,7 +1972,7 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
     std::fs::write(&dd.pdb_path, file).map_err(|e| {
         err!(
             "LINK",
-            1201,
+            Lnk::PdbWrite,
             "error writing to program database '{}'; {e}",
             dd.pdb_path.display()
         )

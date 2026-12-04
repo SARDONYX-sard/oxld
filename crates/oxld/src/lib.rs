@@ -63,7 +63,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub use crate::diag::{Diagnostic, DiagnosticHandler, Severity, StderrHandler};
-pub use crate::error::Error;
+pub use crate::error::{Error, Lnk};
 
 use crate::config::Config;
 use crate::diag::Diag;
@@ -192,11 +192,18 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
     if lk.config.diag.failed_by_wx() {
         crate::bail!(
             "LINK",
-            1218,
+            Lnk::WarningAsError,
             "warning treated as error; no output file generated"
         );
     }
     let guid = writer::write(&lk, &layout, &out, entry)?;
+    if lk.forced {
+        lk.config.diag.warn(
+            &out.display().to_string(),
+            Lnk::ForcedImage,
+            "image being generated due to /FORCE option; image may not run",
+        );
+    }
     exports::write_import_library(&lk, &out)?;
     t.phase("write");
     if let Some(guid) = guid {

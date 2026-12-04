@@ -30,7 +30,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::error::Error;
+use crate::error::{Error, Lnk};
 
 /// How serious a [`Diagnostic`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,10 +51,11 @@ pub struct Diagnostic {
     /// The file the message is about, or `LINK` for none. Empty for messages.
     /// e.g. `hello.obj`, `libcmt.lib(exe_main.obj)`.
     pub origin: String,
-    /// link.exe's message number, e.g. `Some(2019)` for LNK2019. `None` for
+    /// link.exe's message number, e.g. `Some(Lnk::UnresolvedExternalReferenced)`
+    /// for LNK2019. `None` for
     /// messages, and for warnings link.exe has no number for (e.g. LLVM's
     /// warnings during LTO).
-    pub code: Option<u32>,
+    pub code: Option<Lnk>,
     pub message: String,
 }
 
@@ -72,16 +73,12 @@ impl fmt::Display for Diagnostic {
             };
         };
         let severity = match self.severity {
-            Severity::Error if crate::error::is_fatal(code) => "fatal error",
+            Severity::Error if code.is_fatal() => "fatal error",
             Severity::Error => "error",
             Severity::Warning => "warning",
             Severity::Message => "message",
         };
-        write!(
-            f,
-            "{} : {severity} LNK{code}: {}",
-            self.origin, self.message
-        )
+        write!(f, "{} : {severity} {code}: {}", self.origin, self.message)
     }
 }
 
@@ -143,17 +140,17 @@ struct Policy {
     /// Warnings reported before the policy was set (while parsing the
     /// command line), so `/WX` given after e.g. an unknown option still
     /// counts that option's LNK4044, like link.exe.
-    early: Vec<Option<u32>>,
+    early: Vec<Option<Lnk>>,
     set: bool,
 }
 
 impl Policy {
     /// Whether `/WX` makes warning `code` an error.
-    fn is_error(&self, code: Option<u32>) -> bool {
+    fn is_error(&self, code: Option<Lnk>) -> bool {
         match &self.wx {
             WarningsAsErrors::No => false,
             WarningsAsErrors::All => true,
-            WarningsAsErrors::Only(codes) => code.is_some_and(|c| codes.contains(&c)),
+            WarningsAsErrors::Only(codes) => code.is_some_and(|c| codes.contains(&c.number())),
         }
     }
 }
@@ -208,10 +205,10 @@ impl Diag {
         self.failed_by_wx.load(Ordering::Relaxed)
     }
 
-    /// e.g. `diag.warn("LINK", 4044, "unrecognized option '/foo'; ignored")`.
+    /// e.g. `diag.warn("LINK", Lnk::UnrecognizedOption, "unrecognized option '/foo'; ignored")`.
     ///
     /// Dropped if `/IGNORE` lists `code`; marks the link failed if `/WX` covers it.
-    pub fn warn(&self, origin: &str, code: u32, message: impl fmt::Display) {
+    pub fn warn(&self, origin: &str, code: Lnk, message: impl fmt::Display) {
         if self.record_warning(Some(code)) {
             return;
         }
@@ -236,13 +233,13 @@ impl Diag {
 
     /// Applies the policy to a warning about to be reported; returns whether
     /// it is ignored (`/IGNORE`). `None` = a warning without a number.
-    fn record_warning(&self, code: Option<u32>) -> bool {
+    fn record_warning(&self, code: Option<Lnk>) -> bool {
         let mut p = self.policy.write().unwrap_or_else(|e| e.into_inner());
         if !p.set {
             p.early.push(code);
             return false;
         }
-        if code.is_some_and(|c| p.ignore.contains(&c)) {
+        if code.is_some_and(|c| p.ignore.contains(&c.number())) {
             return true;
         }
         if p.is_error(code) {

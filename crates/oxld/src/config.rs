@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use oxld_coff::consts::{Machine, Subsystem};
 
 use crate::diag::{Diag, WarningsAsErrors};
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::{bail, err};
 
@@ -562,7 +563,7 @@ pub(crate) fn parse_size_pair(opt: &str, v: &str, default_commit: u64) -> Result
         (Some(r), Some(c)) => Ok((r, c)),
         _ => bail!(
             "LINK",
-            1147,
+            Lnk::InvalidNumber,
             "invalid number specified with option '/{opt}:{v}'"
         ),
     }
@@ -587,7 +588,7 @@ fn parse_subsystem(v: &str) -> Result<(Subsystem, Option<(u16, u16)>)> {
         "boot_application" => Subsystem::BootApplication,
         _ => bail!(
             "LINK",
-            1246,
+            Lnk::IncompatibleWithMachine,
             "'/SUBSYSTEM:{v}' not compatible with '/MACHINE:X64'"
         ),
     };
@@ -597,7 +598,11 @@ fn parse_subsystem(v: &str) -> Result<(Subsystem, Option<(u16, u16)>)> {
             let (maj, min) = ver.split_once('.').unwrap_or((ver, "0"));
             match (maj.parse(), min.parse()) {
                 (Ok(a), Ok(b)) => Some((a, b)),
-                _ => bail!("LINK", 1147, "invalid subsystem version '{ver}'"),
+                _ => bail!(
+                    "LINK",
+                    Lnk::InvalidNumber,
+                    "invalid subsystem version '{ver}'"
+                ),
             }
         }
     };
@@ -608,7 +613,13 @@ fn parse_subsystem(v: &str) -> Result<(Subsystem, Option<(u16, u16)>)> {
 ///
 /// e.g. `"3.7"` => (3, 7); `"10"` => (10, 0).
 fn parse_version(opt: &str, v: &str) -> Result<(u16, u16)> {
-    let bad = || err!("LINK", 1117, "syntax error in option '{opt}:{v}'");
+    let bad = || {
+        err!(
+            "LINK",
+            Lnk::OptionSyntax,
+            "syntax error in option '{opt}:{v}'"
+        )
+    };
     let (major, minor) = v.split_once('.').unwrap_or((v, "0"));
     Ok((
         major.parse().map_err(|_| bad())?,
@@ -627,9 +638,13 @@ fn parse_codes(opt: &str, v: &str) -> Result<Vec<u32>> {
                 .get(..3)
                 .filter(|p| p.eq_ignore_ascii_case("lnk"))
                 .map_or(c, |_| &c[3..]);
-            digits
-                .parse()
-                .map_err(|_| err!("LINK", 1117, "syntax error in option '{opt}:{v}'"))
+            digits.parse().map_err(|_| {
+                err!(
+                    "LINK",
+                    Lnk::OptionSyntax,
+                    "syntax error in option '{opt}:{v}'"
+                )
+            })
         })
         .collect()
 }
@@ -638,7 +653,11 @@ fn parse_codes(opt: &str, v: &str) -> Result<Vec<u32>> {
 fn parse_pair(opt: &str, v: &str) -> Result<(String, String)> {
     match v.split_once('=') {
         Some((a, b)) if !a.is_empty() && !b.is_empty() => Ok((a.to_string(), b.to_string())),
-        _ => bail!("LINK", 1117, "syntax error in option '{opt}:{v}'"),
+        _ => bail!(
+            "LINK",
+            Lnk::OptionSyntax,
+            "syntax error in option '{opt}:{v}'"
+        ),
     }
 }
 
@@ -652,7 +671,13 @@ pub enum ManifestMode {
 
 /// Parses the value of `/MANIFEST:`: `EMBED[,ID=n]` or `NO`.
 fn parse_manifest(v: &str) -> Result<(ManifestMode, Option<u16>)> {
-    let bad = || err!("LINK", 1117, "syntax error in option 'MANIFEST:{v}'");
+    let bad = || {
+        err!(
+            "LINK",
+            Lnk::OptionSyntax,
+            "syntax error in option 'MANIFEST:{v}'"
+        )
+    };
     if v.eq_ignore_ascii_case("no") {
         return Ok((ManifestMode::No, None));
     }
@@ -688,13 +713,21 @@ fn parse_manifest_uac(v: &str) -> Result<Option<(String, String)>> {
     };
     let (mut level, mut ui) = ("'asInvoker'".to_string(), "'false'".to_string());
     for part in v.split_whitespace() {
-        let (k, val) = part
-            .split_once('=')
-            .ok_or_else(|| err!("LINK", 1117, "syntax error in option 'MANIFESTUAC:{v}'"))?;
+        let (k, val) = part.split_once('=').ok_or_else(|| {
+            err!(
+                "LINK",
+                Lnk::OptionSyntax,
+                "syntax error in option 'MANIFESTUAC:{v}'"
+            )
+        })?;
         match k.to_ascii_lowercase().as_str() {
             "level" => level = quote(val),
             "uiaccess" => ui = quote(val),
-            _ => bail!("LINK", 1117, "syntax error in option 'MANIFESTUAC:{v}'"),
+            _ => bail!(
+                "LINK",
+                Lnk::OptionSyntax,
+                "syntax error in option 'MANIFESTUAC:{v}'"
+            ),
         }
     }
     Ok(Some((level, ui)))
@@ -729,7 +762,7 @@ impl Config {
             let req = || -> Result<&str> {
                 match value {
                     Some(v) if !v.is_empty() => Ok(v),
-                    _ => bail!("LINK", 1117, "syntax error in option '{name}'"),
+                    _ => bail!("LINK", Lnk::OptionSyntax, "syntax error in option '{name}'"),
                 }
             };
             match name.as_str() {
@@ -743,7 +776,7 @@ impl Config {
                         parse_int(v)
                             .and_then(|n| u16::try_from(n).ok())
                             .ok_or_else(|| {
-                                err!("LINK", 1117, "syntax error in option 'DEPENDENTLOADFLAG:{v}'")
+                                err!("LINK", Lnk::OptionSyntax, "syntax error in option 'DEPENDENTLOADFLAG:{v}'")
                             })?,
                     );
                 }
@@ -755,7 +788,7 @@ impl Config {
                         Some(v) => parse_int(v)
                             .and_then(|n| u32::try_from(n).ok())
                             .ok_or_else(|| {
-                                err!("LINK", 1117, "syntax error in option 'FUNCTIONPADMIN:{v}'")
+                                err!("LINK", Lnk::OptionSyntax, "syntax error in option 'FUNCTIONPADMIN:{v}'")
                             })?,
                     }
                 }
@@ -776,13 +809,19 @@ impl Config {
                     c.subsystem_version = v.or(c.subsystem_version);
                 }
                 "machine" => {
-                    c.machine = Some(match req()?.to_ascii_lowercase().as_str() {
-                        "x64" | "amd64" => Machine::Amd64,
-                        "x86" | "i386" => Machine::I386,
-                        "arm64" => Machine::Arm64,
-                        "arm" => Machine::ArmNt,
-                        v => bail!("LINK", 1146, "invalid machine '{v}'"),
-                    })
+                    let v = req()?;
+                    match v.to_ascii_lowercase().as_str() {
+                        "x64" | "amd64" => c.machine = Some(Machine::Amd64),
+                        "x86" | "i386" => c.machine = Some(Machine::I386),
+                        "arm64" => c.machine = Some(Machine::Arm64),
+                        "arm" => c.machine = Some(Machine::ArmNt),
+                        // Like link.exe: a warning, and the machine comes from the inputs.
+                        _ => c.diag.warn(
+                            "LINK",
+                            Lnk::InvalidValueIgnored,
+                            format_args!("invalid value '{v}', must be 'ARM, ARM64, X64, or X86'; option ignored"),
+                        ),
+                    }
                 }
                 "dll" => c.dll = true,
                 "noentry" => c.no_entry = true,
@@ -806,7 +845,7 @@ impl Config {
                 "manifestinput" => c.manifest_inputs.push(PathBuf::from(req()?)),
                 "base" => match parse_int(req()?) {
                     Some(b) => c.image_base = Some(b),
-                    None => bail!("LINK", 1147, "invalid number specified with option '/BASE'"),
+                    None => bail!("LINK", Lnk::InvalidNumber, "invalid number specified with option '/BASE'"),
                 },
                 "dynamicbase" => c.dynamic_base = yes_no(value),
                 "highentropyva" => c.high_entropy_va = yes_no(value),
@@ -882,12 +921,12 @@ impl Config {
                                     .and_then(|(_, n)| n.parse::<u8>().ok())
                                     .filter(|&n| n <= 3)
                                     .ok_or_else(|| {
-                                        err!("LINK", 1117, "syntax error in option '/OPT:{o}'")
+                                        err!("LINK", Lnk::OptionSyntax, "syntax error in option '/OPT:{o}'")
                                     })?;
                             }
                             _ => c.diag.warn(
                                 "LINK",
-                                4044,
+                                Lnk::UnrecognizedOption,
                                 format!("unrecognized option '/OPT:{o}'; ignored"),
                             ),
                         }
@@ -895,7 +934,7 @@ impl Config {
                 }
                 _ => c.diag.warn(
                     "LINK",
-                    4044,
+                    Lnk::UnrecognizedOption,
                     format!("unrecognized option '{arg}'; ignored"),
                 ),
             }
@@ -951,7 +990,7 @@ impl Directives {
             let Some((name, value)) = split_option(&arg) else {
                 diag.warn(
                     origin,
-                    4229,
+                    Lnk::InvalidDirective,
                     format!("invalid directive '{arg}' encountered; ignored"),
                 );
                 continue;
@@ -972,7 +1011,7 @@ impl Directives {
                 | "ignore" | "cetcompat" | "inferasanlibs" | "dependentloadflag" => {}
                 _ => diag.warn(
                     origin,
-                    4229,
+                    Lnk::InvalidDirective,
                     format!("invalid directive '{arg}' encountered; ignored"),
                 ),
             }

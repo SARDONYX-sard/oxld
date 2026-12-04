@@ -44,6 +44,7 @@ use oxld_coff::consts::Machine;
 
 use crate::config::{Config, parse_int, parse_size_pair};
 use crate::diag::Diag;
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::SymId;
 use crate::layout::{Addr, Layout};
@@ -78,7 +79,13 @@ impl ExportSpec {
     /// Parses the value of `/EXPORT:`:
     /// `entryname[=internal][,@ordinal[,NONAME]][,DATA][,PRIVATE]`.
     pub fn parse(v: &str) -> Result<Self> {
-        let syntax = || err!("LINK", 1117, "syntax error in option 'EXPORT:{v}'");
+        let syntax = || {
+            err!(
+                "LINK",
+                Lnk::OptionSyntax,
+                "syntax error in option 'EXPORT:{v}'"
+            )
+        };
         let mut parts = v.split(',');
         let head = parts.next().unwrap_or("");
         let mut e = match head.split_once('=') {
@@ -102,7 +109,11 @@ impl ExportSpec {
         }
         if e.noname && e.ordinal == 0 {
             // An export with neither a name nor a number could not be imported.
-            bail!("LINK", 1117, "'{v}': NONAME requires an ordinal (@n)");
+            bail!(
+                "LINK",
+                Lnk::OptionSyntax,
+                "'{v}': NONAME requires an ordinal (@n)"
+            );
         }
         Ok(e)
     }
@@ -245,7 +256,7 @@ pub(crate) fn parse_def(origin: &str, text: &str, diag: &Diag) -> Result<DefFile
         _ => None,
     };
     let is_keyword = |i: usize| ident(i).is_some_and(|s| DEF_KEYWORDS.contains(&s));
-    let syntax = |what: &str| err!(origin, 1118, "syntax error in '{what}' statement");
+    let syntax = |what: &str| err!(origin, Lnk::DefSyntax, "syntax error in '{what}' statement");
 
     while i < toks.len() {
         let Some(kw) = ident(i) else {
@@ -297,7 +308,7 @@ pub(crate) fn parse_def(origin: &str, text: &str, diag: &Diag) -> Result<DefFile
             "SECTIONS" | "SEGMENTS" => {
                 diag.warn(
                     origin,
-                    4017,
+                    Lnk::StatementNotSupported,
                     format!("{kw} statement not supported; ignored"),
                 );
                 while i < toks.len() && !is_keyword(i) {
@@ -317,7 +328,7 @@ pub(crate) fn parse_def(origin: &str, text: &str, diag: &Diag) -> Result<DefFile
                         Some(Tok::EqEq) => {
                             diag.warn(
                                 origin,
-                                4017,
+                                Lnk::StatementNotSupported,
                                 format!("'==' (EXPORTAS) for '{name}' not supported; ignored"),
                             );
                             i += 2;
@@ -345,7 +356,7 @@ pub(crate) fn parse_def(origin: &str, text: &str, diag: &Diag) -> Result<DefFile
                     def.exports.push(e);
                 }
             }
-            _ => bail!(origin, 1118, "syntax error in '{kw}' statement"),
+            _ => bail!(origin, Lnk::DefSyntax, "syntax error in '{kw}' statement"),
         }
     }
     Ok(def)
@@ -358,8 +369,13 @@ pub fn load_def_file(config: &mut Config) -> Result<()> {
         return Ok(());
     };
     let origin = path.display().to_string();
-    let bytes =
-        std::fs::read(&path).map_err(|e| err!("LINK", 1104, "cannot open file '{origin}': {e}"))?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        err!(
+            "LINK",
+            Lnk::CannotOpenFile,
+            "cannot open file '{origin}': {e}"
+        )
+    })?;
     let def = parse_def(&origin, &crate::cmdline::decode_text(&bytes), &config.diag)?;
     if def.is_dll == Some(true) {
         config.dll = true;
@@ -429,7 +445,7 @@ pub(crate) fn finalize(
                 } else if src == *existing_src {
                     diag.warn(
                         "LINK",
-                        4197,
+                        Lnk::ExportSpecifiedMultipleTimes,
                         format!(
                             "export '{}' specified multiple times; using first specification",
                             spec.name
@@ -448,7 +464,7 @@ pub(crate) fn finalize(
         if !used.insert(e.spec.ordinal) {
             bail!(
                 "LINK",
-                1119,
+                Lnk::InvalidOrdinal,
                 "invalid ordinal number '{}' (used more than once, e.g. by '{}')",
                 e.spec.ordinal,
                 e.spec.name
@@ -463,8 +479,13 @@ pub(crate) fn finalize(
         .unwrap_or(0);
     for e in exports.iter_mut().filter(|e| e.spec.ordinal == 0) {
         max = max.saturating_add(1); // `max` <= 65536 here, cannot saturate
-        e.spec.ordinal = u16::try_from(max)
-            .map_err(|_| err!("LINK", 1119, "too many exported symbols (max 65535)"))?;
+        e.spec.ordinal = u16::try_from(max).map_err(|_| {
+            err!(
+                "LINK",
+                Lnk::InvalidOrdinal,
+                "too many exported symbols (max 65535)"
+            )
+        })?;
     }
     Ok(exports)
 }
@@ -505,7 +526,7 @@ impl ExportTable {
         if exports.is_empty() {
             return Ok(None);
         }
-        let too_big = || err!("LINK", 1248, "export table too large");
+        let too_big = || err!("LINK", Lnk::ImageTooLarge, "export table too large");
         // All counts are <= 65535 (ordinals are u16), so `* 4` fits; names
         // are arbitrary strings, so the running offset uses `checked_add`.
         let base = exports.iter().map(|e| e.spec.ordinal).min().unwrap_or(1);
@@ -680,8 +701,14 @@ pub fn write_import_library(lk: &Linker, out: &Path) -> Result<()> {
         .unwrap_or_else(|| out.with_extension("lib"));
     let dll = dll_name(out);
     let bytes = import_library(lk.machine, &dll, &lk.exports);
-    std::fs::write(&path, bytes)
-        .map_err(|e| err!("LINK", 1104, "cannot open file '{}': {e}", path.display()))
+    std::fs::write(&path, bytes).map_err(|e| {
+        err!(
+            "LINK",
+            Lnk::CannotOpenFile,
+            "cannot open file '{}': {e}",
+            path.display()
+        )
+    })
 }
 
 /// The DLL name recorded in the export table and import library: the output file name.

@@ -1277,7 +1277,10 @@ fn library_links_and_reports_to_handler() {
         .iter()
         .find(|d| d.severity == oxld::Severity::Warning)
         .expect("LNK4044 warning");
-    assert_eq!((w.code, w.origin.as_str()), (Some(4044), "LINK"));
+    assert_eq!(
+        (w.code, w.origin.as_str()),
+        (Some(oxld::Lnk::UnrecognizedOption), "LINK")
+    );
     assert!(
         seen.iter()
             .any(|d| d.severity == oxld::Severity::Message && d.message.contains("Loaded")),
@@ -1304,11 +1307,12 @@ fn library_returns_error_after_reporting_each_one() {
         obj.display().to_string(),
     ];
     let err = oxld::link(&args, handler).unwrap_err();
-    assert_eq!(err.code, 1120);
+    assert_eq!(err.code, oxld::Lnk::UnresolvedExternals);
     let seen = seen.lock().unwrap();
     assert!(
         seen.iter()
-            .any(|d| d.code == Some(2019) && d.message.contains("missing")),
+            .any(|d| d.code == Some(oxld::Lnk::UnresolvedExternalReferenced)
+                && d.message.contains("missing")),
         "{seen:?}"
     );
 }

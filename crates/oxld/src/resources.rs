@@ -43,6 +43,7 @@ use oxld_coff::bytes::put_u32;
 use oxld_coff::res::{ResEntry, ResName};
 
 use crate::config::{Config, ManifestMode};
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::{bail, err};
 
@@ -70,7 +71,7 @@ impl ResourceTable {
         if entries.is_empty() {
             return Ok(None);
         }
-        let too_big = || err!("LINK", 1248, ".rsrc section too large");
+        let too_big = || err!("LINK", Lnk::ImageTooLarge, ".rsrc section too large");
         let mut tree: BTreeMap<ResName, Names<'_>> = BTreeMap::new();
         for (i, (origin, e)) in entries.iter().enumerate() {
             let langs = tree
@@ -81,7 +82,7 @@ impl ResourceTable {
             if langs.insert(e.language, (i, e.data)).is_some() {
                 bail!(
                     origin,
-                    1123,
+                    Lnk::CoffConversionFailed,
                     "duplicate resource. type:{}, name:{}, language:{:#06x}",
                     e.typ,
                     e.name,
@@ -280,7 +281,7 @@ pub fn manifest(config: &Config, dependencies: &[String], out: &Path) -> Result<
     if !config.manifest_inputs.is_empty() && config.manifest != ManifestMode::No {
         config.diag.warn(
             "LINK",
-            4044,
+            Lnk::UnrecognizedOption,
             "/MANIFESTINPUT is not supported yet (needs manifest merging); ignored",
         );
     }
@@ -293,8 +294,14 @@ pub fn manifest(config: &Config, dependencies: &[String], out: &Path) -> Result<
                 p.push(".manifest");
                 p.into()
             });
-            std::fs::write(&path, manifest_xml(config, dependencies))
-                .map_err(|e| err!("LINK", 1104, "cannot open file '{}': {e}", path.display()))?;
+            std::fs::write(&path, manifest_xml(config, dependencies)).map_err(|e| {
+                err!(
+                    "LINK",
+                    Lnk::CannotOpenFile,
+                    "cannot open file '{}': {e}",
+                    path.display()
+                )
+            })?;
             Ok(None)
         }
     }

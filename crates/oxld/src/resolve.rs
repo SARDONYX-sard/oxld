@@ -21,6 +21,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{Config, Directives, normalize_lib_name};
 use crate::diag::Diag;
+use crate::error::Lnk;
 use crate::error::{Error, Result};
 use crate::exports::{Export, ExportSource, ExportSpec};
 use crate::ids::{
@@ -146,6 +147,9 @@ pub struct Linker {
     /// (file, 0-based section index). Layout gives the folded section the
     /// replacement's address.
     pub icf_folds: Vec<((FileId, u32), (FileId, u32))>,
+    /// Set when `/FORCE` let the link go on past an error (duplicate or
+    /// undefined symbol): the output then gets warning LNK4088.
+    pub forced: bool,
     /// LLVM bitcode inputs, compiled together by [`Linker::run_lto`].
     bitcode: IndexVec<BitcodeId, crate::lto::BitcodeModule>,
     /// `LTO.dll`, loaded when the first bitcode input shows up.
@@ -157,7 +161,7 @@ pub fn read_file(path: &Path) -> Result<&'static [u8]> {
     let open_err = |e: std::io::Error| {
         err!(
             "LINK",
-            1181,
+            Lnk::CannotOpenInputFile,
             "cannot open input file '{}': {e}",
             path.display()
         )
@@ -201,6 +205,7 @@ impl Linker {
             manifest_dependencies: Vec::new(),
             resource_table: None,
             icf_folds: Vec::new(),
+            forced: false,
             bitcode: IndexVec::new(),
             lto: None,
         }
@@ -326,13 +331,34 @@ impl Linker {
             SymKind::Defined { .. } | SymKind::Absolute { .. } | SymKind::Bitcode { .. }
                 if matches!(kind, SymKind::Bitcode { weak: true, .. }) => {}
             SymKind::Bitcode { weak: true, .. } => sym.kind = kind,
-            _ => {
+            existing => {
                 let name = sym.name;
-                let e = err!(file_name, 2005, "{name} already defined in another object");
+                // link.exe names the object of the first definition.
+                let first = match existing {
+                    SymKind::Defined { file, .. } | SymKind::Common { file, .. } => {
+                        self.files.get(file).map(|f| f.name.as_str())
+                    }
+                    SymKind::Bitcode { module, .. } => {
+                        self.bitcode.get(module).map(|m| m.name.as_str())
+                    }
+                    _ => None,
+                }
+                .unwrap_or("another object");
                 if self.config.force {
-                    self.config.diag.warn(file_name, 4088, &e.message);
+                    self.forced = true;
+                    self.config.diag.warn(
+                        file_name,
+                        Lnk::AlreadyDefinedIgnored,
+                        format_args!(
+                            "{name} already defined in {first}; second definition ignored"
+                        ),
+                    );
                 } else {
-                    self.errors.push(e);
+                    self.errors.push(err!(
+                        file_name,
+                        Lnk::AlreadyDefined,
+                        "{name} already defined in {first}"
+                    ));
                 }
             }
         }
@@ -384,7 +410,7 @@ impl Linker {
             if m != Machine::Amd64 {
                 bail!(
                     display,
-                    1112,
+                    Lnk::MachineConflict,
                     "machine type {} is not supported yet (only X64)",
                     m.name()
                 );
@@ -393,7 +419,7 @@ impl Linker {
         } else if self.machine != m {
             bail!(
                 display,
-                1112,
+                Lnk::MachineConflict,
                 "module machine type '{}' conflicts with target machine type '{}'",
                 m.name(),
                 self.machine.name()
@@ -422,7 +448,13 @@ impl Linker {
         } = p;
         self.check_machine(&name, obj.machine)?;
         let file_id = self.files.next_id();
-        let corrupt = |e: oxld_coff::ParseError| err!(name, 1107, "invalid or corrupt file: {e}");
+        let corrupt = |e: oxld_coff::ParseError| {
+            err!(
+                name,
+                Lnk::InvalidOrCorruptFile,
+                "invalid or corrupt file: {e}"
+            )
+        };
         let nsec = sections.len();
 
         // --- Pass B: decide which COMDAT sections survive --------------------
@@ -448,7 +480,7 @@ impl Linker {
                     if sel == comdat_select::NODUPLICATES {
                         self.errors.push(err!(
                             name,
-                            2005,
+                            Lnk::AlreadyDefined,
                             "{} already defined in another object",
                             s.name
                         ));
@@ -598,7 +630,7 @@ impl Linker {
             match self.fail_if_mismatch.get(&key) {
                 Some((v, first)) if *v != value => bail!(
                     origin,
-                    2038,
+                    Lnk::MismatchDetected,
                     "mismatch detected for '{key}': value '{v}' (in {first}) doesn't match value '{value}' (in {origin})"
                 ),
                 Some(_) => {}
@@ -835,7 +867,11 @@ impl Linker {
         for e in self.errors.drain(..) {
             self.config.diag.error(&e);
         }
-        bail!("LINK", 1169, "one or more multiply defined symbols found")
+        bail!(
+            "LINK",
+            Lnk::MultiplyDefined,
+            "one or more multiply defined symbols found"
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -852,7 +888,11 @@ impl Linker {
         }
         let inputs = std::mem::take(&mut self.config.inputs);
         if inputs.is_empty() {
-            bail!("LINK", 1561, "no input files specified");
+            bail!(
+                "LINK",
+                Lnk::EntryPointMustBeDefined,
+                "no input files specified"
+            );
         }
         // Open, map and parse every input in parallel, then merge in command-line order.
         let lib_dirs = &self.lib_dirs;
@@ -894,12 +934,18 @@ impl Linker {
             } else if self.is_defined("WinMain") || self.is_defined("wWinMain") || self.config.dll {
                 Subsystem::WindowsGui
             } else if self.config.entry.is_some() {
-                self.config
-                    .diag
-                    .warn("LINK", 4031, "no subsystem specified; CONSOLE assumed");
+                self.config.diag.warn(
+                    "LINK",
+                    Lnk::NoSubsystem,
+                    "no subsystem specified; CONSOLE assumed",
+                );
                 Subsystem::WindowsCui
             } else {
-                bail!("LINK", 1561, "entry point must be defined");
+                bail!(
+                    "LINK",
+                    Lnk::EntryPointMustBeDefined,
+                    "entry point must be defined"
+                );
             });
         }
         let entry = match &self.config.entry {
@@ -1000,7 +1046,11 @@ impl Linker {
                     .par_iter()
                     .map(|lib| match find_lib(lib_dirs, lib) {
                         Some(path) => load_input(lib_dirs, &path, diag),
-                        None => Err(err!("LINK", 1104, "cannot open file '{lib}'")),
+                        None => Err(err!(
+                            "LINK",
+                            Lnk::CannotOpenFile,
+                            "cannot open file '{lib}'"
+                        )),
                     })
                     .collect();
                 for l in loaded {
@@ -1100,18 +1150,33 @@ fn load_input(lib_dirs: &[PathBuf], path: &Path, diag: &Diag) -> Result<Loaded> 
     let data = read_file(&path)?;
     let display = path.display().to_string();
     if archive::is_archive(data) {
-        let ar = Archive::parse(data)
-            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+        let ar = Archive::parse(data).map_err(|e| {
+            err!(
+                display,
+                Lnk::InvalidOrCorruptFile,
+                "invalid or corrupt file: {e}"
+            )
+        })?;
         return Ok(Loaded::Archive { path, ar });
     }
     if import::is_import_object(data) {
-        let imp = ImportObject::parse(data)
-            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+        let imp = ImportObject::parse(data).map_err(|e| {
+            err!(
+                display,
+                Lnk::InvalidOrCorruptFile,
+                "invalid or corrupt file: {e}"
+            )
+        })?;
         return Ok(Loaded::Import { display, imp });
     }
     if oxld_coff::res::is_res(data) {
-        let entries = oxld_coff::res::parse(data)
-            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+        let entries = oxld_coff::res::parse(data).map_err(|e| {
+            err!(
+                display,
+                Lnk::InvalidOrCorruptFile,
+                "invalid or corrupt file: {e}"
+            )
+        })?;
         return Ok(Loaded::Resources { display, entries });
     }
     load_object(display, data, diag)
@@ -1126,7 +1191,7 @@ fn load_object(display: String, data: &'static [u8], diag: &Diag) -> Result<Load
     if crate::lto::is_msvc_ltcg_object(data) {
         bail!(
             display,
-            1257,
+            Lnk::CodeGenerationFailed,
             "MSVC link-time code generation object (compiled with /GL) is not supported; \
              recompile without /GL, or use clang-cl -flto for LTO"
         );
@@ -1136,15 +1201,23 @@ fn load_object(display: String, data: &'static [u8], diag: &Diag) -> Result<Load
 
 /// Parses one archive member (no shared state: runs in parallel).
 fn load_member(ar: &ArchiveFile, member_off: u32, diag: &Diag) -> Result<Loaded> {
-    let member = ar
-        .ar
-        .member_at(member_off)
-        .map_err(|e| err!(ar.path.display(), 1107, "invalid or corrupt file: {e}"))?;
+    let member = ar.ar.member_at(member_off).map_err(|e| {
+        err!(
+            ar.path.display(),
+            Lnk::InvalidOrCorruptFile,
+            "invalid or corrupt file: {e}"
+        )
+    })?;
     let lib = ar.path.file_name().unwrap_or_default().to_string_lossy();
     let display = format!("{lib}({})", member.name);
     if import::is_import_object(member.data) {
-        let imp = ImportObject::parse(member.data)
-            .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
+        let imp = ImportObject::parse(member.data).map_err(|e| {
+            err!(
+                display,
+                Lnk::InvalidOrCorruptFile,
+                "invalid or corrupt file: {e}"
+            )
+        })?;
         Ok(Loaded::Import { display, imp })
     } else {
         load_object(display, member.data, diag)
@@ -1187,9 +1260,20 @@ pub(crate) struct ParsedObject {
 
 /// Parses an object file: sections, symbols, COMDAT info and directives.
 pub(crate) fn parse_object(name: String, data: &'static [u8], diag: &Diag) -> Result<ParsedObject> {
-    let obj =
-        ObjectFile::parse(data).map_err(|e| err!(name, 1107, "invalid or corrupt file: {e}"))?;
-    let corrupt = |e: oxld_coff::ParseError| err!(name, 1107, "invalid or corrupt file: {e}");
+    let obj = ObjectFile::parse(data).map_err(|e| {
+        err!(
+            name,
+            Lnk::InvalidOrCorruptFile,
+            "invalid or corrupt file: {e}"
+        )
+    })?;
+    let corrupt = |e: oxld_coff::ParseError| {
+        err!(
+            name,
+            Lnk::InvalidOrCorruptFile,
+            "invalid or corrupt file: {e}"
+        )
+    };
 
     // --- Sections -------------------------------------------------------
     let mut sections = Vec::with_capacity(obj.sections.len());

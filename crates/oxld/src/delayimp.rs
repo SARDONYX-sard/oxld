@@ -53,6 +53,7 @@ use oxld_coff::bytes::{put_u32, put_u64};
 use oxld_coff::consts::base_reloc;
 
 use crate::bail;
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{ImportId, IndexVec};
 use crate::imports::NO_OFFSET;
@@ -196,7 +197,7 @@ impl DelayTables {
             if imp.kind != oxld_coff::import::ImportKind::Code {
                 bail!(
                     "LINK",
-                    1194,
+                    Lnk::DelayLoadData,
                     "cannot delay-load '{}' due to import of data symbol '__imp_{}'; link without /DELAYLOAD:{}",
                     imp.dll,
                     imp.name.unwrap_or_default(),

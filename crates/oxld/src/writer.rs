@@ -25,6 +25,7 @@ use oxld_coff::consts::{
 };
 use rayon::prelude::*;
 
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{ChunkId, FileId};
 use crate::layout::{Addr, ChunkSource, FILE_ALIGN, Layout, SECTION_ALIGN, headers_size};
@@ -70,7 +71,13 @@ impl RelocCtx<'_> {
     pub fn apply(&self, file: FileId, index: u32, chunk_rva: u32, out: &mut [u8]) -> Result<()> {
         let f = &self.lk.files[file];
         let hdr = &f.obj.sections[index as usize];
-        let corrupt = |e: oxld_coff::ParseError| err!(f.name, 1107, "invalid or corrupt file: {e}");
+        let corrupt = |e: oxld_coff::ParseError| {
+            err!(
+                f.name,
+                Lnk::InvalidOrCorruptFile,
+                "invalid or corrupt file: {e}"
+            )
+        };
         for r in f.obj.relocations(hdr).map_err(corrupt)? {
             let Some(width) = reloc_width(r.kind) else {
                 continue;
@@ -80,7 +87,7 @@ impl RelocCtx<'_> {
             let Some(place) = off.checked_add(width).and_then(|end| out.get_mut(off..end)) else {
                 bail!(
                     f.name,
-                    1107,
+                    Lnk::InvalidOrCorruptFile,
                     "relocation offset {:#x} out of range in section {}",
                     r.offset,
                     hdr.name
@@ -94,7 +101,7 @@ impl RelocCtx<'_> {
                 Some(ObjSym::Global(id)) => self.layout.global_addr(self.lk, id),
                 _ => bail!(
                     f.name,
-                    1107,
+                    Lnk::InvalidOrCorruptFile,
                     "relocation refers to invalid symbol index {}",
                     r.symbol_index
                 ),
@@ -157,11 +164,11 @@ pub(crate) enum RelocError {
 
 impl RelocError {
     /// link.exe error number for this failure.
-    pub fn code(self) -> u32 {
+    pub fn code(self) -> Lnk {
         match self {
-            Self::Unsupported(_) => 1107,
-            Self::Rel32OutOfRange(_) => 1248,
-            Self::Addr32OutOfRange(_) => 2017,
+            Self::Unsupported(_) => Lnk::InvalidOrCorruptFile,
+            Self::Rel32OutOfRange(_) => Lnk::ImageTooLarge,
+            Self::Addr32OutOfRange(_) => Lnk::Addr32InvalidWithoutLargeAddressAwareNo,
         }
     }
 }
@@ -296,10 +303,13 @@ pub fn build_base_relocs(lk: &Linker, layout: &Layout) -> Result<Vec<u8>> {
             let f = &lk.files[file];
             let hdr = &f.obj.sections[index as usize];
             let mut v = Vec::new();
-            let relocs = f
-                .obj
-                .relocations(hdr)
-                .map_err(|e| err!(f.name, 1107, "invalid or corrupt file: {e}"))?;
+            let relocs = f.obj.relocations(hdr).map_err(|e| {
+                err!(
+                    f.name,
+                    Lnk::InvalidOrCorruptFile,
+                    "invalid or corrupt file: {e}"
+                )
+            })?;
             for r in relocs {
                 let ty = match r.kind {
                     amd64::ADDR64 => base_reloc::DIR64,
@@ -395,8 +405,14 @@ fn dos_header() -> [u8; 0x80] {
 /// Writes the image. Returns the PDB GUID actually recorded in it (with
 /// `/Brepro` it is a hash of the image, known only after writing), if any.
 pub fn write(lk: &Linker, layout: &Layout, path: &Path, entry: Addr) -> Result<Option<[u8; 16]>> {
-    let open_err =
-        |e: std::io::Error| err!("LINK", 1104, "cannot open file '{}': {e}", path.display());
+    let open_err = |e: std::io::Error| {
+        err!(
+            "LINK",
+            Lnk::CannotOpenFile,
+            "cannot open file '{}': {e}",
+            path.display()
+        )
+    };
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -664,7 +680,7 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     let cfg = &lk.config;
     let nsec = layout.sections.len();
     if headers_size(nsec as u32) > layout.headers_size {
-        bail!("LINK", 1248, "too many sections ({nsec})");
+        bail!("LINK", Lnk::ImageTooLarge, "too many sections ({nsec})");
     }
     buf[..0x80].copy_from_slice(&dos_header());
     buf[PE_SIG_OFF..COFF_HDR_OFF].copy_from_slice(b"PE\0\0");

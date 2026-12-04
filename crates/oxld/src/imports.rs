@@ -38,6 +38,7 @@
 use oxld_coff::bytes::{put_u32, put_u64};
 
 use crate::delayimp::DelayTables;
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{ImportId, IndexVec, SymId};
 use crate::resolve::Linker;
@@ -186,7 +187,7 @@ impl ImportTables {
             if !t.delay.dlls.iter().any(|x| x.name.eq_ignore_ascii_case(d)) {
                 lk.config.diag.warn(
                     "LINK",
-                    4199,
+                    Lnk::DelayloadNoImports,
                     format_args!("/DELAYLOAD:{d} ignored; no imports found from {d}"),
                 );
             }

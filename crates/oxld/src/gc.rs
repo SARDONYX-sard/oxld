@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use rayon::prelude::*;
 
 use crate::err;
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{FileId, Idx, IndexVec, SymId};
 use crate::resolve::{Linker, ObjSym};
@@ -158,10 +159,13 @@ pub fn mark_live(lk: &mut Linker) -> Result<IndexVec<SymId, bool>> {
                     }
                 }
                 let hdr = &f.obj.sections[si as usize];
-                let relocs = f
-                    .obj
-                    .relocations(hdr)
-                    .map_err(|e| err!(f.name, 1107, "invalid or corrupt file: {e}"))?;
+                let relocs = f.obj.relocations(hdr).map_err(|e| {
+                    err!(
+                        f.name,
+                        Lnk::InvalidOrCorruptFile,
+                        "invalid or corrupt file: {e}"
+                    )
+                })?;
                 for r in relocs {
                     let target = match f.syms.get(r.symbol_index as usize).copied() {
                         Some(ObjSym::Local { section, .. }) => {

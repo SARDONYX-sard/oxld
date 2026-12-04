@@ -47,6 +47,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHasher;
 
 use crate::err;
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{FileId, Idx, SymId};
 use crate::resolve::{Linker, ObjSym};
@@ -127,10 +128,13 @@ pub fn fold(lk: &mut Linker) -> Result<usize> {
     cands.par_iter_mut().try_for_each(|c| -> Result<()> {
         let f = &lk_ro.files[c.file];
         let hdr = &f.obj.sections[c.sec as usize];
-        let relocs = f
-            .obj
-            .relocations(hdr)
-            .map_err(|e| err!(f.name, 1107, "invalid or corrupt file: {e}"))?;
+        let relocs = f.obj.relocations(hdr).map_err(|e| {
+            err!(
+                f.name,
+                Lnk::InvalidOrCorruptFile,
+                "invalid or corrupt file: {e}"
+            )
+        })?;
         c.relocs = relocs
             .map(|r| (r.offset, r.kind, target(lk_ro, c.file, r.symbol_index)))
             .collect();

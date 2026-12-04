@@ -50,6 +50,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
 
 use crate::diag::Diag;
+use crate::error::Lnk;
 use crate::error::Result;
 use crate::{bail, err};
 
@@ -273,7 +274,7 @@ impl LibLto {
         }
         bail!(
             "LINK",
-            1103,
+            Lnk::CannotOpenFile,
             "LLVM bitcode input needs LLVM's {name} for link-time code generation, \
              but it was not found{last_err}; pass /LTOLIBRARY:<path> or set OXLD_LTO_LIBRARY"
         )
@@ -286,7 +287,7 @@ impl LibLto {
                 let s = unsafe { lib.get(concat!($name, "\0").as_bytes()) }.map_err(|e| {
                     err!(
                         "LINK",
-                        1103,
+                        Lnk::CannotOpenFile,
                         "{} is not a usable libLTO ({}: {e})",
                         path.display(),
                         $name
@@ -343,7 +344,7 @@ impl LibLto {
         if handle.is_null() {
             bail!(
                 name,
-                1107,
+                Lnk::InvalidOrCorruptFile,
                 "invalid or corrupt file: cannot read LLVM bitcode with {} ({}): {}\n  \
                  (bitcode must come from an LLVM no newer than the LTO library)",
                 self.path.display(),
@@ -397,7 +398,7 @@ impl LibLto {
         let fail = |what: &str| {
             err!(
                 "LINK",
-                1257,
+                Lnk::CodeGenerationFailed,
                 "code generation failed ({what}): {}",
                 self.last_error()
             )
@@ -419,7 +420,7 @@ impl LibLto {
                 if (self.codegen_add_module)(cg, m.handle) != 0 {
                     return Err(err!(
                         m.name,
-                        1257,
+                        Lnk::CodeGenerationFailed,
                         "code generation failed (adding the module): {}",
                         self.last_error()
                     ));
