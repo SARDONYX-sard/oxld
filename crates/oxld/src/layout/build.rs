@@ -128,6 +128,7 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
 
     // 2. Group chunks into output sections, in link.exe's order.
     let mut sections = group_sections(&lk.merges, &chunks, own_didat);
+    apply_section_options(lk, &mut sections);
     if let Some(v) = &mut volatile {
         chunks[v.chunk].size = v.size(lk, &sections, &chunks);
     }
@@ -370,6 +371,36 @@ fn push_safeseh_chunk(lk: &mut Linker, s: &mut SafeSeh, chunks: &mut IndexVec<Ch
         ));
     }
     crate::safeseh::define_table_symbol(lk, s);
+}
+
+/// Applies `/SECTION` options to the output sections, in order (see
+/// [`crate::config::SectionAttrs`]).
+fn apply_section_options(lk: &Linker, sections: &mut [OutputSection]) {
+    for opt in &lk.config.sections {
+        // Exact, case-sensitive name, like link.exe.
+        let Some(s) = sections.iter_mut().find(|s| s.name == opt.name) else {
+            lk.config.diag.warn(
+                "LINK",
+                Lnk::SectionNotFound,
+                format_args!(
+                    "section '{}' specified with /SECTION option does not exist",
+                    opt.name
+                ),
+            );
+            continue;
+        };
+        s.characteristics = opt.apply(s.characteristics);
+        if opt.sets_shared() && s.characteristics & IMAGE_SCN_MEM_WRITE == 0 {
+            lk.config.diag.warn(
+                "LINK",
+                Lnk::SharedWithoutWrite,
+                format_args!(
+                    "the SHARED (S) attribute specified for section '{}' is ineffective without the WRITE (W) attribute",
+                    opt.name
+                ),
+            );
+        }
+    }
 }
 
 /// Groups chunks into output sections by name (after `/MERGE` and the

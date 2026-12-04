@@ -73,6 +73,11 @@ oxld takes link.exe's command line. This page lists the options it handles.
 - `/INCLUDE:symbol`: treat `symbol` as referenced.
 - `/ALTERNATENAME:from=to`: use `to` if `from` is not defined.
 - `/MERGE:from=to`: merge output section `from` into `to`.
+- `/SECTION:name,[!]{R|W|E|S|D}...`: change an output section's attributes
+  (read, write, execute, shared, discardable), e.g. `/SECTION:.shared,RWS`.
+  A positive `R`, `W` or `E` replaces all three; without one they are kept.
+  `!` toggles negation for the letters after it. `K` and `P` are ignored,
+  like link.exe.
 - `/FORCE`: write the output despite unresolved or duplicate symbols.
 
 ## Optimization
@@ -150,6 +155,7 @@ Compilers embed some options in objects, e.g. `cl /MT` adds
 - `/FAILIFMISMATCH:key=value`: error `LNK2038` if two objects disagree, e.g.
   on `_ITERATOR_DEBUG_LEVEL`.
 - `/GUARDSYM:symbol[,flags]`: Control Flow Guard flags for a symbol.
+- `/SECTION`, applied after the command line's.
 - `/SUBSYSTEM`, `/ENTRY`, `/STACK`, `/HEAP`, e.g. a GUI program's
   `#pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup")`.
   As with link.exe:
@@ -161,16 +167,15 @@ Compilers embed some options in objects, e.g. `cl /MT` adds
 
 These are accepted and ignored; any other option warns `LNK4229`:
 
-| Option               | Kind            | Why                                                                                                                 |
-| -------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `/SECTION`           | Not implemented | Section attributes are not changed, e.g. `#pragma comment(linker, "/SECTION:.shared,RWS")` makes no shared section. |
-| `/DISALLOWLIB`       | Not implemented | Should fail the link if the named library is used; the check is skipped (the output is the same).                   |
-| `/RELEASE`           | Not implemented | Only from the command line. Rarely found in objects.                                                                |
-| `/OPT`               | Not implemented | Only from the command line. Rarely found in objects.                                                                |
-| `/IGNORE`            | Not implemented | Only from the command line. Rarely found in objects.                                                                |
-| `/CETCOMPAT`         | Not implemented | Only from the command line. Rarely found in objects.                                                                |
-| `/DEPENDENTLOADFLAG` | Not implemented | Only from the command line. Rarely found in objects.                                                                |
-| `/INCREMENTAL`       | No effect       | As on the command line.                                                                                             |
-| `/EDITANDCONTINUE`   | No effect       | As on the command line (Edit and Continue is not supported).                                                        |
-| `/THROWINGNEW`       | No effect       | Compiler-emitted hint; not needed to link.                                                                          |
-| `/INFERASANLIBS`     | No effect       | Compiler-emitted hint; not needed to link.                                                                          |
+| Option               | Kind            | Why                                                                                               |
+| -------------------- | --------------- | ------------------------------------------------------------------------------------------------- |
+| `/DISALLOWLIB`       | Not implemented | Should fail the link if the named library is used; the check is skipped (the output is the same). |
+| `/RELEASE`           | Not implemented | Only from the command line. Rarely found in objects.                                              |
+| `/OPT`               | Not implemented | Only from the command line. Rarely found in objects.                                              |
+| `/IGNORE`            | Not implemented | Only from the command line. Rarely found in objects.                                              |
+| `/CETCOMPAT`         | Not implemented | Only from the command line. Rarely found in objects.                                              |
+| `/DEPENDENTLOADFLAG` | Not implemented | Only from the command line. Rarely found in objects.                                              |
+| `/INCREMENTAL`       | No effect       | As on the command line.                                                                           |
+| `/EDITANDCONTINUE`   | No effect       | As on the command line (Edit and Continue is not supported).                                      |
+| `/THROWINGNEW`       | No effect       | Compiler-emitted hint; not needed to link.                                                        |
+| `/INFERASANLIBS`     | No effect       | Compiler-emitted hint; not needed to link.                                                        |

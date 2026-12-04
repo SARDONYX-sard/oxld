@@ -527,6 +527,60 @@ fn whole_archive_loads_unreferenced_members() {
     }
 }
 
+/// `/SECTION` from `.drectve` (a shared data section) and from the
+/// command line, applied in that order like link.exe.
+#[test]
+fn section_option_and_directive() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xb8, 7, 0, 0, 0, 0xc3]); // mov eax, 7; ret
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    b.add_section(".shared", DATA, &[0; 4]);
+    b.add_section(".other", DATA, &[0; 4]);
+    b.add_section(
+        ".drectve",
+        IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE,
+        b" /SECTION:.shared,RWS ",
+    );
+    write(dir.path(), "s.obj", &b.build());
+    let out = oxld()
+        .current_dir(dir.path())
+        .args([
+            "/ENTRY:start",
+            "/SUBSYSTEM:CONSOLE",
+            "/SECTION:.other,R",
+            "/SECTION:.nosuch,S",
+            "s.obj",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        output.contains(
+            "LINK : warning LNK4039: section '.nosuch' specified with /SECTION option does not exist"
+        ),
+        "{output}"
+    );
+    let exe = dir.path().join("s.exe");
+    assert_eq!(run(&exe).status.code(), Some(7));
+    let image = std::fs::read(&exe).unwrap();
+    let rw = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+    assert_eq!(
+        section_flags(&image, ".shared"),
+        Some(rw | IMAGE_SCN_MEM_SHARED)
+    );
+    // `R` alone replaces read/write with read-only.
+    assert_eq!(
+        section_flags(&image, ".other"),
+        Some(IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ)
+    );
+}
+
 /// `/SUBSYSTEM`, `/ENTRY`, `/STACK` and `/HEAP` in `.drectve`, as a GUI
 /// program's `#pragma comment(linker, ...)` puts them, with link.exe's
 /// precedence over the command line.
@@ -2017,6 +2071,20 @@ fn library_returns_error_after_reporting_each_one() {
 // ---------------------------------------------------------------------------
 
 /// Reads a little-endian u16/u32 of the optional header (PE32+) of `image`.
+/// `Characteristics` of the image's section `name`, if any.
+fn section_flags(image: &[u8], name: &str) -> Option<u32> {
+    let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(image[pe + 6..pe + 8].try_into().unwrap()) as usize;
+    let opt_size = u16::from_le_bytes(image[pe + 20..pe + 22].try_into().unwrap()) as usize;
+    let table = pe + 24 + opt_size;
+    (0..count)
+        .map(|i| &image[table + i * 40..table + (i + 1) * 40])
+        .find_map(|h| {
+            let n = h[..8].split(|&b| b == 0).next().unwrap();
+            (n == name.as_bytes()).then(|| u32::from_le_bytes(h[36..40].try_into().unwrap()))
+        })
+}
+
 fn opt_u16(image: &[u8], off: usize) -> u16 {
     let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
     let o = pe + 24 + off;

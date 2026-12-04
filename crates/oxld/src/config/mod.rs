@@ -19,12 +19,14 @@ use crate::diag::Diag;
 mod directives;
 mod guard;
 mod parse;
+mod section;
 #[cfg(test)]
 mod tests;
 mod values;
 
 pub use directives::Directives;
 pub use guard::Guard;
+pub use section::SectionAttrs;
 pub(crate) use values::parse_size_pair;
 pub use values::{normalize_lib_name, parse_int};
 
@@ -348,6 +350,16 @@ pub struct Config {
     /// - e.g. `/MERGE:.CRT=.rdata`.
     pub merges: Vec<(String, String)>,
 
+    /// `/SECTION:name,attributes` (repeatable)
+    ///
+    /// - Meaning: change an output section's attributes, e.g. make it
+    ///   shared between processes.
+    /// - Action: applied in order, the command line's first, then those
+    ///   from objects' `.drectve` (see [`SectionAttrs::parse`]). A name
+    ///   that matches no section warns LNK4039.
+    /// - e.g. `/SECTION:.shared,RWS`, `/SECTION:.text,!E` (not executable).
+    pub sections: Vec<SectionAttrs>,
+
     /// `/FORCE`
     ///
     /// - Meaning: write the image even if symbols are undefined or duplicated.
@@ -573,6 +585,7 @@ impl Default for Config {
             delay_loads: Vec::new(),
             alternate_names: Vec::new(),
             merges: Vec::new(),
+            sections: Vec::new(),
             force: false,
             verbose: false,
             time: false,

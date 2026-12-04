@@ -108,3 +108,36 @@ fn guardsym_directive() {
         ]
     );
 }
+
+#[test]
+fn section_attributes() {
+    use oxld_coff::consts::{
+        IMAGE_SCN_CNT_INITIALIZED_DATA as DATA, IMAGE_SCN_MEM_DISCARDABLE as D,
+        IMAGE_SCN_MEM_EXECUTE as E, IMAGE_SCN_MEM_READ as R, IMAGE_SCN_MEM_SHARED as S,
+        IMAGE_SCN_MEM_WRITE as W,
+    };
+    // Each case: attributes applied to a read/write data section, and the
+    // result link.exe gives.
+    let rw = DATA | R | W;
+    for (attrs, expected) in [
+        ("S", rw | S),    // R/W/E kept when none is given
+        ("s", rw | S),    // case-insensitive
+        ("!W", DATA | R), // negated: only clears
+        ("E", DATA | E),  // a positive R/W/E replaces all three
+        ("ER", DATA | E | R),
+        ("RWSDKP", rw | S | D), // K and P are ignored
+        ("!R!W", DATA | W),     // `!` toggles: R cleared, W set
+        ("!RW", DATA),          // both negated
+        ("R!W", DATA | R),
+        ("!!W", DATA | W),
+        ("RW!", rw),
+        ("", rw),
+    ] {
+        let a = SectionAttrs::parse(&format!(".shr,{attrs}")).unwrap();
+        assert_eq!(a.name, ".shr");
+        assert_eq!(a.apply(rw), expected, "{attrs:?}");
+    }
+    for bad in [".shr", ".shr,X", ".shr,ALIGN=0x1000", ",RW"] {
+        assert!(SectionAttrs::parse(bad).is_err(), "{bad:?}");
+    }
+}

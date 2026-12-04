@@ -6,6 +6,7 @@ use crate::diag::Diag;
 use crate::error::Lnk;
 use crate::error::Result;
 
+use super::SectionAttrs;
 use super::values::{parse_pair, parse_size_pair, parse_subsystem, split_option};
 
 /// Effects of one object file's `.drectve` section.
@@ -39,6 +40,8 @@ pub struct Directives {
     pub stack: Option<(u64, u64)>,
     /// `/HEAP:reserve[,commit]`.
     pub heap: Option<(u64, u64)>,
+    /// `/SECTION:name,attributes`, e.g. `/SECTION:.shared,RWS`.
+    pub sections: Vec<SectionAttrs>,
 }
 
 /// One `/GUARDSYM:symbol,flags` directive. e.g. the CRT's `longjmp` object
@@ -99,10 +102,9 @@ impl Directives {
                 "subsystem" => d.subsystem = Some(parse_subsystem(v)?),
                 "stack" => d.stack = Some(parse_size_pair("STACK", v, 0x1000)?),
                 "heap" => d.heap = Some(parse_size_pair("HEAP", v, 0x1000)?),
-                // TODO: /SECTION.
-                "section" | "editandcontinue" | "throwingnew" | "disallowlib" | "release"
-                | "incremental" | "opt" | "ignore" | "cetcompat" | "inferasanlibs"
-                | "dependentloadflag" => {}
+                "section" => d.sections.push(SectionAttrs::parse(v)?),
+                "editandcontinue" | "throwingnew" | "disallowlib" | "release" | "incremental"
+                | "opt" | "ignore" | "cetcompat" | "inferasanlibs" | "dependentloadflag" => {}
                 _ => diag.warn(
                     origin,
                     Lnk::InvalidDirective,

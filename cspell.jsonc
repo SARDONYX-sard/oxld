@@ -244,6 +244,7 @@
     "rustc",
     "rustflags",
     "rvas",
+    "RWSDKP",
     "RWSTRING",
     "SAFESEH",
     "scrt",

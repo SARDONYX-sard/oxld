@@ -88,6 +88,8 @@ pub enum Lnk {
     /// "failure during conversion to COFF: file invalid or corrupt"
     /// (resources: duplicates, `.rsrc` objects mixed with `.res` files).
     CoffConversionFailed = 1123,
+    /// "invalid argument 'arg' specified with /SECTION".
+    InvalidSectionArgument = 1137,
     /// "invalid number specified with option 'option'".
     InvalidNumber = 1147,
     /// "one or more multiply defined symbols found".
@@ -154,6 +156,11 @@ pub enum Lnk {
     /// "'filename' is missing debugging information for referencing module;
     /// linking object as if no debug info".
     PdbMissingDebugInfo = 4204,
+    /// "section 'name' specified with /SECTION option does not exist".
+    SectionNotFound = 4039,
+    /// "the SHARED (S) attribute specified for section 'name' is
+    /// ineffective without the WRITE (W) attribute".
+    SharedWithoutWrite = 4223,
     /// "invalid directive 'directive' encountered; ignored".
     InvalidDirective = 4229,
     /// "directive '/ENTRY:x' not compatible with switch '/ENTRY:y'; ignored".

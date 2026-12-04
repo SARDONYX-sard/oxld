@@ -13,7 +13,7 @@ use super::values::{
     normalize_lib_name, parse_codes, parse_int, parse_manifest, parse_manifest_uac, parse_pair,
     parse_size_pair, parse_subsystem, parse_version, split_option, yes_no,
 };
-use super::{Config, ManifestMode};
+use super::{Config, ManifestMode, SectionAttrs};
 
 impl Config {
     /// Parses the fully expanded command line (see [`crate::cmdline::expand_args`]).
@@ -171,6 +171,7 @@ impl Config {
                     .alternate_names
                     .push(parse_pair("/ALTERNATENAME", req()?)?),
                 "merge" => c.merges.push(parse_pair("/MERGE", req()?)?),
+                "section" => c.sections.push(SectionAttrs::parse(req()?)?),
                 "force" => c.force = true,
                 "verbose" => c.verbose = true,
                 "time" | "time+" => c.time = true,

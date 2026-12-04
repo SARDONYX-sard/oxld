@@ -56,6 +56,7 @@ impl Linker {
                 Some(_) => {}
             }
         }
+        self.config.sections.extend(d.sections);
         if self.config.stack.is_none() {
             self.config.stack = d.stack;
         }
