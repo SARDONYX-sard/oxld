@@ -81,13 +81,15 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
 - Exports and imports: `/EXPORT` `/DEF` `/IMPLIB` `/NOIMPLIB` `/DELAYLOAD`
 - Manifest: `/MANIFEST[:EMBED]` `/MANIFESTUAC` `/MANIFESTDEPENDENCY` `/MANIFESTFILE`
 - Image header: `/BASE` `/FIXED` `/DYNAMICBASE` `/HIGHENTROPYVA` `/NXCOMPAT`
-  `/LARGEADDRESSAWARE` `/TSAWARE` `/STACK` `/HEAP`
+  `/LARGEADDRESSAWARE` `/TSAWARE` `/STACK` `/HEAP` `/VERSION` `/OSVERSION`
+  `/RELEASE` (checksum) `/CETCOMPAT` `/DEPENDENTLOADFLAG` `/FUNCTIONPADMIN`
 - Libraries and symbols: `/LIBPATH` `/DEFAULTLIB` `/NODEFAULTLIB` `/INCLUDE`
   `/ALTERNATENAME` `/MERGE` `/FORCE`
 - Optimization: `/OPT:REF` `/OPT:NOREF` `/OPT:ICF` `/OPT:NOICF`
 - LTO: `/OPT:LLDLTO=N` `/MLLVM` `/LTOLIBRARY`
 - Debug info: `/DEBUG` `/PDB` `/PDBALTPATH`
-- Diagnostics: `/VERBOSE` `/TIME` `/Brepro`
+- Diagnostics: `/VERBOSE` `/TIME` `/WX[:NO|:nnnn,...]` `/IGNORE:nnnn,...`
+- Reproducible output: `/Brepro`
 
 Unknown options print warning `LNK4044` and are ignored, like link.exe.
 

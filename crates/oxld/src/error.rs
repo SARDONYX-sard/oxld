@@ -23,7 +23,7 @@ pub struct Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let severity = if (1000..2000).contains(&self.code) {
+        let severity = if crate::error::is_fatal(self.code) {
             "fatal error"
         } else {
             "error"
@@ -54,4 +54,10 @@ macro_rules! err {
 #[macro_export]
 macro_rules! bail {
     ($($arg:tt)*) => { return Err($crate::err!($($arg)*)) };
+}
+
+/// Whether link.exe calls error `code` a "fatal error": the LNK1xxx range,
+/// except LNK1218 (`/WX`), which it prints as a plain "error".
+pub(crate) fn is_fatal(code: u32) -> bool {
+    (1000..2000).contains(&code) && code != 1218
 }

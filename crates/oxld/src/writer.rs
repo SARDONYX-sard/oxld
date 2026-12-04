@@ -557,11 +557,21 @@ fn write_into(
     write_headers(lk, layout, buf, entry)?;
 
     // --- PDB signature ------------------------------------------------------------
-    let Some(d) = &layout.debug_dir else {
-        return Ok(None);
-    };
+    let guid = pdb_guid(lk, layout, buf);
+    // Last: the checksum covers every other byte of the file.
+    if lk.config.release {
+        let sum = pe_checksum(buf);
+        put_u32(&mut buf[OPT_HDR_RANGE], 64, sum);
+    }
+    Ok(guid)
+}
+
+/// The GUID of the PDB the image points at, or `None` without `/DEBUG`.
+fn pdb_guid(lk: &Linker, layout: &Layout, buf: &mut [u8]) -> Option<[u8; 16]> {
+    let d = layout.debug_dir.as_ref()?;
+    let cv = d.codeview.as_ref()?;
     if !lk.config.brepro {
-        return Ok(Some(d.guid));
+        return Some(cv.guid);
     }
     // Reproducible build: the GUID is a hash of the image (written with a zero
     // GUID), so identical inputs give identical outputs, yet a changed image
@@ -569,7 +579,38 @@ fn write_into(
     let guid = crate::pdb::content_guid(buf);
     let off = layout.chunks[layout.debug_chunk].file_off as usize;
     d.patch_guid(&mut buf[off..], guid);
-    Ok(Some(guid))
+    Some(guid)
+}
+
+/// The PE image checksum (`CheckSum` in the optional header), as
+/// `CheckSumMappedFile` (imagehlp) computes it:
+///
+/// 1. add up the file as little-endian 16-bit words, skipping the checksum
+///    field itself, folding each carry back into the low 16 bits
+///    (one's-complement style);
+/// 2. add the file length.
+///
+/// Windows verifies it only for drivers and some system DLLs.
+pub(crate) fn pe_checksum(file: &[u8]) -> u32 {
+    // The 4-byte CheckSum field: optional header + 64.
+    let skip = OPT_HDR_RANGE.start + 64..OPT_HDR_RANGE.start + 68;
+    let (words, rest) = file.as_chunks::<2>();
+    let mut sum: u32 = 0;
+    for (i, w) in words.iter().enumerate() {
+        // `i * 2` < file.len(): no overflow.
+        if skip.contains(&(i * 2)) {
+            continue;
+        }
+        // At most 0xFFFF + 0xFFFF before folding: fits in u32.
+        sum += u32::from(u16::from_le_bytes(*w));
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    if let [b] = rest {
+        sum += u32::from(*b);
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    // The image is < 4 GiB (PE limit); wrapping matches the reference algorithm.
+    sum.wrapping_add(file.len() as u32)
 }
 
 /// Sorts `.pdata` by function start address.
@@ -703,16 +744,16 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     put_u64(opt, 24, layout.image_base); // ImageBase
     put_u32(opt, 32, SECTION_ALIGN); // SectionAlignment
     put_u32(opt, 36, FILE_ALIGN); // FileAlignment
-    put_u16(opt, 40, 6); // MajorOperatingSystemVersion
-    put_u16(opt, 42, 0); // MinorOperatingSystemVersion
-    put_u16(opt, 44, 0); // MajorImageVersion (/VERSION)
-    put_u16(opt, 46, 0); // MinorImageVersion
+    put_u16(opt, 40, cfg.os_version.0); // MajorOperatingSystemVersion (/OSVERSION)
+    put_u16(opt, 42, cfg.os_version.1); // MinorOperatingSystemVersion
+    put_u16(opt, 44, cfg.version.0); // MajorImageVersion (/VERSION)
+    put_u16(opt, 46, cfg.version.1); // MinorImageVersion
     put_u16(opt, 48, sub_major); // MajorSubsystemVersion
     put_u16(opt, 50, sub_minor); // MinorSubsystemVersion
     put_u32(opt, 52, 0); // Win32VersionValue (reserved, must be 0)
     put_u32(opt, 56, layout.image_size); // SizeOfImage (multiple of SectionAlignment)
     put_u32(opt, 60, layout.headers_size); // SizeOfHeaders (multiple of FileAlignment)
-    put_u32(opt, 64, 0); // CheckSum (only verified for drivers; /RELEASE sets it)
+    put_u32(opt, 64, 0); // CheckSum: filled in at the very end with /RELEASE
     put_u16(opt, 68, subsystem as u16); // Subsystem
     put_u16(opt, 70, dllc); // DllCharacteristics
     put_u64(opt, 72, cfg.stack.0); // SizeOfStackReserve
@@ -760,10 +801,21 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     }
     // Load config: `_load_config_used` from the CRT; its first u32 is its own size.
     if let Some(rva) = symbol_rva(lk, layout, "_load_config_used") {
-        let size = rva_to_file_off(layout, rva)
+        let off = rva_to_file_off(layout, rva);
+        let size = off
             .and_then(|off| buf.get(off..off.checked_add(4)?))
             .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
         dirs[dir::LOAD_CONFIG] = (rva, size);
+        // `/DEPENDENTLOADFLAG`: IMAGE_LOAD_CONFIG_DIRECTORY64.DependentLoadFlags,
+        // a u16 at offset 78, present when the structure is at least 80 bytes.
+        if let (Some(flags), Some(off)) = (cfg.dependent_load_flag, off)
+            && size >= 80
+            && let Some(field) = off
+                .checked_add(78)
+                .and_then(|o| buf.get_mut(o..o.checked_add(2)?))
+        {
+            field.copy_from_slice(&flags.to_le_bytes());
+        }
     }
     // Data directories: 16 x (u32 RVA, u32 size) at the end of the optional header.
     let opt = &mut buf[OPT_HDR_RANGE];

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use oxld_coff::consts::{Machine, Subsystem};
 
-use crate::diag::Diag;
+use crate::diag::{Diag, WarningsAsErrors};
 use crate::error::Result;
 use crate::{bail, err};
 
@@ -395,6 +395,57 @@ pub struct Config {
     /// - e.g. `/LTOLIBRARY:C:\Program Files\LLVM\bin\LTO.dll`.
     pub lto_library: Option<PathBuf>,
 
+    /// `/VERSION:major[.minor]`
+    ///
+    /// - Meaning: the image's own version, for the program's use.
+    /// - Action: written to `MajorImageVersion`/`MinorImageVersion` (u16 each).
+    /// - Range: 0..=65535 each. Default 0.0.
+    /// - e.g. `/VERSION:3.7` => 3.7 (dumpbin shows `3.07`).
+    pub version: (u16, u16),
+
+    /// `/OSVERSION:major[.minor]`
+    ///
+    /// - Meaning: the oldest Windows the image is meant for (informational;
+    ///   the loader checks the subsystem version instead).
+    /// - Action: written to `MajorOperatingSystemVersion`/`Minor...`.
+    /// - Range: 0..=65535 each. Default 6.0, like link.exe for x64.
+    pub os_version: (u16, u16),
+
+    /// `/DEPENDENTLOADFLAG:flags`
+    ///
+    /// - Meaning: default `LOAD_LIBRARY_SEARCH_*` flags the loader uses for
+    ///   this image's static imports. e.g. 0x800 = only System32, which
+    ///   blocks DLL planting next to the program.
+    /// - Action: written to `DependentLoadFlags` of the load config
+    ///   structure (`_load_config_used`), if the image has one.
+    /// - Range: u16. Default: not set (the CRT's value, normally 0).
+    pub dependent_load_flag: Option<u16>,
+
+    /// `/CETCOMPAT[:NO]`
+    ///
+    /// - Meaning: the image works with CET shadow stacks (hardware-checked
+    ///   return addresses), so Windows may enforce them.
+    /// - Action: adds an "extended DLL characteristics" debug directory
+    ///   entry with `IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT`.
+    /// - Range: flag. Default off.
+    pub cet_compat: bool,
+
+    /// `/RELEASE`
+    ///
+    /// - Meaning: mark a release build.
+    /// - Action: writes the PE checksum into the optional header (required
+    ///   for drivers; otherwise 0).
+    pub release: bool,
+
+    /// `/FUNCTIONPADMIN[:size]`
+    ///
+    /// - Meaning: reserve room before each function so it can be hot-patched
+    ///   (redirected with a jump while the program runs).
+    /// - Action: `size` bytes of `int3` (0xCC) before every function in its
+    ///   own COMDAT (compiled with `/Gy`).
+    /// - Range: bytes; without a size, 6 on x64 like link.exe. Default 0.
+    pub function_pad_min: u32,
+
     /// Where warnings and messages go (see [`crate::DiagnosticHandler`]).
     pub(crate) diag: Diag,
 }
@@ -449,6 +500,12 @@ impl Default for Config {
             lto_opt_level: 2,
             mllvm: Vec::new(),
             lto_library: None,
+            version: (0, 0),
+            os_version: (6, 0),
+            dependent_load_flag: None,
+            cet_compat: false,
+            release: false,
+            function_pad_min: 0,
             diag: Diag::default(),
         }
     }
@@ -547,6 +604,36 @@ fn parse_subsystem(v: &str) -> Result<(Subsystem, Option<(u16, u16)>)> {
     Ok((sub, ver))
 }
 
+/// Parses `major[.minor]` (decimal, each 0..=65535) for `/VERSION` and `/OSVERSION`.
+///
+/// e.g. `"3.7"` => (3, 7); `"10"` => (10, 0).
+fn parse_version(opt: &str, v: &str) -> Result<(u16, u16)> {
+    let bad = || err!("LINK", 1117, "syntax error in option '{opt}:{v}'");
+    let (major, minor) = v.split_once('.').unwrap_or((v, "0"));
+    Ok((
+        major.parse().map_err(|_| bad())?,
+        minor.parse().map_err(|_| bad())?,
+    ))
+}
+
+/// Parses a comma-separated list of warning numbers (`/IGNORE`, `/WX`).
+///
+/// e.g. `"4044,4099"` => [4044, 4099]; `"LNK4044"` is accepted too.
+fn parse_codes(opt: &str, v: &str) -> Result<Vec<u32>> {
+    v.split(',')
+        .map(|c| {
+            let c = c.trim();
+            let digits = c
+                .get(..3)
+                .filter(|p| p.eq_ignore_ascii_case("lnk"))
+                .map_or(c, |_| &c[3..]);
+            digits
+                .parse()
+                .map_err(|_| err!("LINK", 1117, "syntax error in option '{opt}:{v}'"))
+        })
+        .collect()
+}
+
 /// Parses `a=b` (used by `/ALTERNATENAME` and `/MERGE`).
 fn parse_pair(opt: &str, v: &str) -> Result<(String, String)> {
     match v.split_once('=') {
@@ -625,6 +712,8 @@ impl Config {
             diag,
             ..Self::default()
         };
+        let mut wx = WarningsAsErrors::No;
+        let mut ignore = Vec::new();
         for arg in args {
             let Some((name, value)) = split_option(arg) else {
                 // link.exe treats a `.def` input like `/DEF:`.
@@ -646,6 +735,39 @@ impl Config {
             match name.as_str() {
                 "out" => c.out = Some(PathBuf::from(req()?)),
                 "mllvm" => c.mllvm.push(req()?.to_string()),
+                "version" => c.version = parse_version("/VERSION", req()?)?,
+                "osversion" => c.os_version = parse_version("/OSVERSION", req()?)?,
+                "dependentloadflag" => {
+                    let v = req()?;
+                    c.dependent_load_flag = Some(
+                        parse_int(v)
+                            .and_then(|n| u16::try_from(n).ok())
+                            .ok_or_else(|| {
+                                err!("LINK", 1117, "syntax error in option 'DEPENDENTLOADFLAG:{v}'")
+                            })?,
+                    );
+                }
+                "cetcompat" => c.cet_compat = !value.is_some_and(|v| v.eq_ignore_ascii_case("no")),
+                "release" => c.release = true,
+                "functionpadmin" => {
+                    c.function_pad_min = match value {
+                        None | Some("") => 6,
+                        Some(v) => parse_int(v)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                err!("LINK", 1117, "syntax error in option 'FUNCTIONPADMIN:{v}'")
+                            })?,
+                    }
+                }
+                // `/WX`, `/WX:NO`, `/WX:4044,4099`.
+                "wx" => {
+                    wx = match value {
+                        None | Some("") => WarningsAsErrors::All,
+                        Some(v) if v.eq_ignore_ascii_case("no") => WarningsAsErrors::No,
+                        Some(v) => WarningsAsErrors::Only(parse_codes("/WX", v)?),
+                    }
+                }
+                "ignore" => ignore.extend(parse_codes("/IGNORE", req()?)?),
                 "ltolibrary" => c.lto_library = Some(PathBuf::from(req()?)),
                 "entry" => c.entry = Some(req()?.to_string()),
                 "subsystem" => {
@@ -730,20 +852,12 @@ impl Config {
                 | "ltcg"
                 | "debugtype"
                 | "natvis"
-                | "release"
                 | "map"
                 | "mapinfo"
-                | "ignore"
                 | "guard"
-                | "cetcompat"
-                | "functionpadmin"
                 | "profile"
                 | "nocoffgrpinfo"
                 | "emittoolversioninfo"
-                | "dependentloadflag"
-                | "osversion"
-                | "version"
-                | "wx"
                 | "pdbcompress"
                 | "sourcelink"
                 | "inferasanlibs"
@@ -786,6 +900,7 @@ impl Config {
                 ),
             }
         }
+        c.diag.set_policy(ignore, wx);
         Ok(c)
     }
 

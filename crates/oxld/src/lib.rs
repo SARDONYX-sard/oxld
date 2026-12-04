@@ -187,6 +187,15 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
         Some(id) => layout.global_addr(&lk, id),
         None => layout::Addr::Undefined,
     };
+    // `/WX`: a warning that counts as an error stops the link before any
+    // output is written (link.exe: LNK1218).
+    if lk.config.diag.failed_by_wx() {
+        crate::bail!(
+            "LINK",
+            1218,
+            "warning treated as error; no output file generated"
+        );
+    }
     let guid = writer::write(&lk, &layout, &out, entry)?;
     exports::write_import_library(&lk, &out)?;
     t.phase("write");

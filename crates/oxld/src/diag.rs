@@ -27,7 +27,8 @@
 //! SPDX-License-Identifier: MIT (mold: common/error.rs)
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::error::Error;
 
@@ -71,7 +72,7 @@ impl fmt::Display for Diagnostic {
             };
         };
         let severity = match self.severity {
-            Severity::Error if (1000..2000).contains(&code) => "fatal error",
+            Severity::Error if crate::error::is_fatal(code) => "fatal error",
             Severity::Error => "error",
             Severity::Warning => "warning",
             Severity::Message => "message",
@@ -121,13 +122,54 @@ impl DiagnosticHandler for StderrHandler {
     }
 }
 
+/// `/WX[:NO|:nnnn,...]`: which warnings fail the link.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum WarningsAsErrors {
+    /// `/WX:NO` or not given.
+    #[default]
+    No,
+    /// `/WX`: every warning.
+    All,
+    /// `/WX:4044,4099`: only these.
+    Only(Vec<u32>),
+}
+
+/// How warnings are treated, set from the command line after parsing.
+#[derive(Debug, Default)]
+struct Policy {
+    /// `/IGNORE:nnnn,...`: warnings not reported at all.
+    ignore: Vec<u32>,
+    wx: WarningsAsErrors,
+    /// Warnings reported before the policy was set (while parsing the
+    /// command line), so `/WX` given after e.g. an unknown option still
+    /// counts that option's LNK4044, like link.exe.
+    early: Vec<Option<u32>>,
+    set: bool,
+}
+
+impl Policy {
+    /// Whether `/WX` makes warning `code` an error.
+    fn is_error(&self, code: Option<u32>) -> bool {
+        match &self.wx {
+            WarningsAsErrors::No => false,
+            WarningsAsErrors::All => true,
+            WarningsAsErrors::Only(codes) => code.is_some_and(|c| codes.contains(&c)),
+        }
+    }
+}
+
 /// The handler of one link, shared by all its phases (cheap to clone).
 #[derive(Clone)]
-pub(crate) struct Diag(Arc<dyn DiagnosticHandler>);
+pub(crate) struct Diag {
+    handler: Arc<dyn DiagnosticHandler>,
+    policy: Arc<RwLock<Policy>>,
+    /// Set when a warning that `/WX` turns into an error was reported.
+    failed_by_wx: Arc<AtomicBool>,
+}
 
 impl Default for Diag {
     fn default() -> Self {
-        Self(Arc::new(StderrHandler))
+        Self::new(Arc::new(StderrHandler))
     }
 }
 
@@ -139,12 +181,41 @@ impl fmt::Debug for Diag {
 
 impl Diag {
     pub fn new(handler: Arc<dyn DiagnosticHandler>) -> Self {
-        Self(handler)
+        Self {
+            handler,
+            policy: Arc::default(),
+            failed_by_wx: Arc::default(),
+        }
+    }
+
+    /// Applies `/IGNORE` and `/WX` (from the command line) to later warnings.
+    pub fn set_policy(&self, ignore: Vec<u32>, wx: WarningsAsErrors) {
+        let mut p = self.policy.write().unwrap_or_else(|e| e.into_inner());
+        p.ignore = ignore;
+        p.wx = wx;
+        p.set = true;
+        if std::mem::take(&mut p.early)
+            .into_iter()
+            .any(|c| p.is_error(c))
+        {
+            self.failed_by_wx.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a warning was reported that `/WX` makes an error
+    /// (the link must then fail with LNK1218 and write no output).
+    pub fn failed_by_wx(&self) -> bool {
+        self.failed_by_wx.load(Ordering::Relaxed)
     }
 
     /// e.g. `diag.warn("LINK", 4044, "unrecognized option '/foo'; ignored")`.
+    ///
+    /// Dropped if `/IGNORE` lists `code`; marks the link failed if `/WX` covers it.
     pub fn warn(&self, origin: &str, code: u32, message: impl fmt::Display) {
-        self.0.handle(&Diagnostic {
+        if self.record_warning(Some(code)) {
+            return;
+        }
+        self.handler.handle(&Diagnostic {
             severity: Severity::Warning,
             origin: origin.to_string(),
             code: Some(code),
@@ -154,7 +225,8 @@ impl Diag {
 
     /// A warning link.exe has no number for. e.g. one from LLVM during LTO.
     pub fn warn_uncoded(&self, origin: &str, message: impl fmt::Display) {
-        self.0.handle(&Diagnostic {
+        self.record_warning(None);
+        self.handler.handle(&Diagnostic {
             severity: Severity::Warning,
             origin: origin.to_string(),
             code: None,
@@ -162,14 +234,31 @@ impl Diag {
         });
     }
 
+    /// Applies the policy to a warning about to be reported; returns whether
+    /// it is ignored (`/IGNORE`). `None` = a warning without a number.
+    fn record_warning(&self, code: Option<u32>) -> bool {
+        let mut p = self.policy.write().unwrap_or_else(|e| e.into_inner());
+        if !p.set {
+            p.early.push(code);
+            return false;
+        }
+        if code.is_some_and(|c| p.ignore.contains(&c)) {
+            return true;
+        }
+        if p.is_error(code) {
+            self.failed_by_wx.store(true, Ordering::Relaxed);
+        }
+        false
+    }
+
     /// Reports an error without stopping (the caller fails the link later).
     pub fn error(&self, e: &Error) {
-        self.0.handle(&Diagnostic::from(e));
+        self.handler.handle(&Diagnostic::from(e));
     }
 
     /// A `/VERBOSE` or `/TIME` line.
     pub fn message(&self, message: impl fmt::Display) {
-        self.0.handle(&Diagnostic {
+        self.handler.handle(&Diagnostic {
             severity: Severity::Message,
             origin: String::new(),
             code: None,

@@ -1312,3 +1312,143 @@ fn library_returns_error_after_reporting_each_one() {
         "{seen:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Image header options
+// ---------------------------------------------------------------------------
+
+/// Reads a little-endian u16/u32 of the optional header (PE32+) of `image`.
+fn opt_u16(image: &[u8], off: usize) -> u16 {
+    let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+    let o = pe + 24 + off;
+    u16::from_le_bytes(image[o..o + 2].try_into().unwrap())
+}
+
+fn opt_u32(image: &[u8], off: usize) -> u32 {
+    u32::from(opt_u16(image, off)) | (u32::from(opt_u16(image, off + 2)) << 16)
+}
+
+/// `CheckSumMappedFile`'s algorithm, written independently of oxld's.
+fn reference_checksum(image: &[u8]) -> u32 {
+    let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+    let skip = pe + 24 + 64;
+    let mut sum: u64 = 0;
+    for (i, w) in image.chunks(2).enumerate() {
+        if i * 2 == skip || i * 2 == skip + 2 {
+            continue;
+        }
+        sum += u64::from(w[0]) | (u64::from(*w.get(1).unwrap_or(&0)) << 8);
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    (sum as u32).wrapping_add(image.len() as u32)
+}
+
+/// `/VERSION`, `/OSVERSION`, `/RELEASE` (checksum), `/CETCOMPAT`
+/// (extended DLL characteristics debug entry) and `/FUNCTIONPADMIN`.
+#[test]
+fn header_version_checksum_cet_and_function_padding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xb8, 9, 0, 0, 0, 0xc3]);
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    // A function in its own COMDAT: gets the hot-patch padding.
+    let f = b.add_section(".text$mn", TEXT | IMAGE_SCN_LNK_COMDAT, &[0xc3]);
+    b.add_section_symbol(f, comdat_select::ANY, 0);
+    b.add_symbol("f", 0, f as i32, sym_class::EXTERNAL);
+    write(dir.path(), "h.obj", &b.build());
+
+    link_ok(
+        dir.path(),
+        &[
+            "/ENTRY:start",
+            "/SUBSYSTEM:CONSOLE",
+            "/INCLUDE:f",
+            "/OPT:NOREF",
+            "/VERSION:3.7",
+            "/OSVERSION:10.2",
+            "/RELEASE",
+            "/CETCOMPAT",
+            "/FUNCTIONPADMIN:32",
+            "h.obj",
+        ],
+    );
+    let exe = dir.path().join("h.exe");
+    let image = std::fs::read(&exe).unwrap();
+    assert_eq!(
+        (opt_u16(&image, 40), opt_u16(&image, 42)),
+        (10, 2),
+        "OS version"
+    );
+    assert_eq!(
+        (opt_u16(&image, 44), opt_u16(&image, 46)),
+        (3, 7),
+        "image version"
+    );
+    assert_eq!(opt_u32(&image, 64), reference_checksum(&image), "checksum");
+    // DEBUG data directory (index 6): one 28-byte entry of type 20.
+    let (dbg_rva, dbg_size) = (
+        opt_u32(&image, 112 + 6 * 8),
+        opt_u32(&image, 112 + 6 * 8 + 4),
+    );
+    assert!(
+        dbg_rva != 0 && dbg_size == 28,
+        "debug directory {dbg_rva:#x} {dbg_size}"
+    );
+    // .text: `start` (6 bytes), then >= 32 bytes of int3 before `f`.
+    let pe = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+    let nsec = usize::from(u16::from_le_bytes([image[pe + 6], image[pe + 7]]));
+    let text_off = (0..nsec)
+        .map(|i| &image[pe + 24 + 240 + i * 40..][..40])
+        .find(|h| h.starts_with(b".text"))
+        .map(|h| u32::from_le_bytes(h[20..24].try_into().unwrap()) as usize)
+        .expect(".text");
+    let text = &image[text_off..];
+    assert_eq!(&text[..6], &[0xb8, 9, 0, 0, 0, 0xc3]);
+    let f_off = 6 + text[6..].iter().take_while(|&&b| b == 0xcc).count();
+    assert!(f_off >= 6 + 32, "padding before f: {}", f_off - 6);
+    assert_eq!(text[f_off], 0xc3);
+    assert_eq!(run(&exe).status.code(), Some(9));
+}
+
+/// `/WX` fails the link on a warning (even one from earlier on the command
+/// line) without writing the output; `/IGNORE` suppresses later warnings.
+#[test]
+fn wx_fails_on_warning_and_ignore_suppresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xc3]);
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    write(dir.path(), "w.obj", &b.build());
+    let base = ["/ENTRY:start", "/SUBSYSTEM:CONSOLE", "w.obj"];
+
+    let out = oxld()
+        .current_dir(dir.path())
+        .args(["/bogus", "/WX"])
+        .args(base)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("LNK4044") && err.contains("error LNK1218"),
+        "{err}"
+    );
+    assert!(!dir.path().join("w.exe").exists(), "no output with /WX");
+
+    let out = oxld()
+        .current_dir(dir.path())
+        .args(["/WX:4099", "/bogus"])
+        .args(base)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "/WX:4099 does not cover LNK4044");
+
+    // LNK4031 (no subsystem) is reported after the command line is parsed.
+    let out = oxld()
+        .current_dir(dir.path())
+        .args(["/IGNORE:4031", "/WX", "/ENTRY:start", "w.obj"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !err.contains("LNK4031"), "{err}");
+}

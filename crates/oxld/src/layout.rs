@@ -32,8 +32,8 @@
 
 use oxld_coff::consts::{
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
-    IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
-    IMAGE_SCN_OBJECT_ONLY_MASK,
+    IMAGE_SCN_LNK_COMDAT, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+    IMAGE_SCN_MEM_WRITE, IMAGE_SCN_OBJECT_ONLY_MASK,
 };
 use rustc_hash::FxHashMap;
 
@@ -612,6 +612,7 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
     let headers_size = headers_size((sections.len() as u32).saturating_add(1));
     let mut rva = align_u32(headers_size, SECTION_ALIGN)?;
     let mut file_off = headers_size;
+    let pad = lk.config.function_pad_min;
     for s in &mut sections {
         s.rva = rva;
         s.file_off = file_off;
@@ -619,6 +620,14 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         let mut init_end = 0u32;
         for &ci in &s.chunks {
             let c = &mut chunks[ci];
+            // `/FUNCTIONPADMIN`: hot-patch room (filled with `int3` like all
+            // code padding) before each function in its own COMDAT.
+            if pad > 0
+                && c.characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_LNK_COMDAT)
+                    == IMAGE_SCN_CNT_CODE | IMAGE_SCN_LNK_COMDAT
+            {
+                off = add_u32(off, pad)?;
+            }
             off = align_u32(off, c.align)?;
             c.rva = add_u32(rva, off)?;
             c.file_off = add_u32(file_off, off)?;
