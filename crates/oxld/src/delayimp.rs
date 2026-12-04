@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(&TAIL_MERGE[51..54], &[0x48, 0x8D, 0x0D]); // lea rcx, [rip+rel32]
         assert_eq!(TAIL_MERGE[58], 0xE8); // call rel32
         assert_eq!(&TAIL_MERGE[117..], &[0xFF, 0xE0]); // jmp rax
-        assert!(TAIL_SLOT as usize >= TAIL_MERGE.len() && TAIL_SLOT % 16 == 0);
+        assert!(TAIL_SLOT as usize >= TAIL_MERGE.len() && TAIL_SLOT.is_multiple_of(16));
         // The prolog (unwind info byte 1) ends right after `sub rsp, 68h`.
         assert_eq!(&TAIL_MERGE[20..24], &[0x48, 0x83, 0xEC, 0x68]);
         assert_eq!(UNWIND_INFO[1], 24);

@@ -148,11 +148,11 @@ impl<'a> Archive<'a> {
     /// Member names are either `foo.obj/` (short, `/`-terminated) or `/123`
     /// (offset into the long names table, entries terminated by `\0` or `/\n`).
     fn resolve_name(&self, raw: &'a str) -> Result<&'a str> {
-        if let Some(digits) = raw.strip_prefix('/') {
-            if let Ok(off) = digits.parse::<usize>() {
-                let s = cstr(self.long_names, off)?;
-                return Ok(s.split("/\n").next().unwrap_or(s));
-            }
+        if let Some(digits) = raw.strip_prefix('/')
+            && let Ok(off) = digits.parse::<usize>()
+        {
+            let s = cstr(self.long_names, off)?;
+            return Ok(s.split("/\n").next().unwrap_or(s));
         }
         Ok(raw.strip_suffix('/').unwrap_or(raw))
     }

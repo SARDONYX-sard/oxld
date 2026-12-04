@@ -259,10 +259,10 @@ fn field_list_refs(body: &[u8], run: &mut impl FnMut(usize, usize, RefKind)) {
             _ => return,
         };
         off = off.saturating_add(len);
-        if let Some(&pad) = body.get(off) {
-            if pad >= LF_PAD0 {
-                off = off.saturating_add(usize::from(pad & 0x0f));
-            }
+        if let Some(&pad) = body.get(off)
+            && pad >= LF_PAD0
+        {
+            off = off.saturating_add(usize::from(pad & 0x0f));
         }
     }
 }
@@ -801,7 +801,7 @@ pub(crate) fn merge(lk: &Linker) -> MergedTypes {
 /// PDB requires, with its length field fixed.
 fn padded(rec: &[u8]) -> Vec<u8> {
     let mut v = rec.to_vec();
-    while v.len() % 4 != 0 {
+    while !v.len().is_multiple_of(4) {
         let left = 4 - v.len() % 4;
         v.push(LF_PAD0 + left as u8);
     }

@@ -597,16 +597,8 @@ pub(crate) fn sort_pdata(data: &mut [u8]) {
     const ENTRY: usize = 12;
     // Entries are 12 bytes; ignore a trailing partial entry (should not happen).
     // Round down to whole entries; the result is <= data.len(), so it cannot overflow.
-    let len = data.len().wrapping_sub(data.len() % ENTRY);
-    let data = &mut data[..len];
-    let mut entries: Vec<[u8; ENTRY]> = data
-        .chunks_exact(ENTRY)
-        .map(|c| c.try_into().unwrap())
-        .collect();
+    let (entries, _) = data.as_chunks_mut::<ENTRY>();
     entries.par_sort_unstable_by_key(|e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
-    for (dst, e) in data.chunks_exact_mut(ENTRY).zip(&entries) {
-        dst.copy_from_slice(e);
-    }
 }
 
 /// Looks up a symbol's RVA by name (for data directories).
@@ -775,7 +767,7 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     }
     // Data directories: 16 x (u32 RVA, u32 size) at the end of the optional header.
     let opt = &mut buf[OPT_HDR_RANGE];
-    for (d, (rva, size)) in opt[112..].chunks_exact_mut(8).zip(dirs) {
+    for (d, (rva, size)) in opt[112..].as_chunks_mut::<8>().0.iter_mut().zip(dirs) {
         put_u32(d, 0, rva);
         put_u32(d, 4, size);
     }
@@ -783,9 +775,9 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     // --- Section headers (40 bytes each, after the optional header) ---
     // The header area was sized for `nsec` headers (checked above), so `zip`
     // never runs out of slots before running out of sections.
-    let headers = buf[SECTION_HEADERS_OFF..].chunks_exact_mut(40);
-    for (h, s) in headers.zip(&layout.sections) {
-        h.copy_from_slice(&section_header(s));
+    let (headers, _) = buf[SECTION_HEADERS_OFF..].as_chunks_mut::<40>();
+    for (h, s) in headers.iter_mut().zip(&layout.sections) {
+        *h = section_header(s);
     }
     Ok(())
 }
@@ -939,7 +931,9 @@ mod tests {
             .collect();
         sort_pdata(&mut data);
         let begins: Vec<u32> = data
-            .chunks_exact(12)
+            .as_chunks::<12>()
+            .0
+            .iter()
             .map(|e| u32::from_le_bytes(e[..4].try_into().unwrap()))
             .collect();
         assert_eq!(begins, [0x1000, 0x2000, 0x3000]);

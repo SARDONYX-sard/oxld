@@ -96,7 +96,7 @@ impl Put for Vec<u8> {
         self.push(0);
     }
     fn align4(&mut self) {
-        while self.len() % 4 != 0 {
+        while !self.len().is_multiple_of(4) {
             self.push(0);
         }
     }
@@ -150,11 +150,10 @@ fn len32(n: usize) -> Result<u32> {
 /// two shift-XOR mixing steps.
 pub(crate) fn hash_v1(s: &[u8]) -> u32 {
     let mut r = 0u32;
-    let mut words = s.chunks_exact(4);
-    for w in &mut words {
-        r ^= u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+    let (words, mut rem) = s.as_chunks::<4>();
+    for w in words {
+        r ^= u32::from_le_bytes(*w);
     }
-    let mut rem = words.remainder();
     if rem.len() >= 2 {
         r ^= u32::from(u16::from_le_bytes([rem[0], rem[1]]));
         rem = &rem[2..];
@@ -176,7 +175,7 @@ fn random_guid() -> [u8; 16] {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let mut g = [0u8; 16];
-    for (i, half) in g.chunks_exact_mut(8).enumerate() {
+    for (i, half) in g.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u128(nanos);
         h.write_u32(std::process::id());
@@ -924,10 +923,10 @@ fn module_names(display: &str) -> (String, String) {
     let abs = |p: &str| {
         std::path::absolute(p).map_or_else(|_| p.to_string(), |a| a.to_string_lossy().into_owned())
     };
-    if let Some(inner) = display.strip_suffix(')') {
-        if let Some(i) = inner.rfind('(') {
-            return (inner[i + 1..].to_string(), abs(&inner[..i]));
-        }
+    if let Some(inner) = display.strip_suffix(')')
+        && let Some(i) = inner.rfind('(')
+    {
+        return (inner[i + 1..].to_string(), abs(&inner[..i]));
     }
     let a = abs(display);
     (a.clone(), a)
@@ -1067,10 +1066,10 @@ impl ModuleBuilder<'_> {
                     wr32(&mut r, 12, 0); // pNext
                 }
                 self.scopes.push(pos);
-            } else if closes_scope(kind) {
-                if let Some(open) = self.scopes.pop() {
-                    wr32(&mut self.syms, open.wrapping_add(8), pos as u32);
-                }
+            } else if closes_scope(kind)
+                && let Some(open) = self.scopes.pop()
+            {
+                wr32(&mut self.syms, open.wrapping_add(8), pos as u32);
             }
             if depth == 0 {
                 match kind {

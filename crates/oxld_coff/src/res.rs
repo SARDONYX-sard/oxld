@@ -182,7 +182,7 @@ mod tests {
         v.extend(((h.len() + 8) as u32).to_le_bytes());
         v.extend(h);
         v.extend(data);
-        while v.len() % 4 != 0 {
+        while !v.len().is_multiple_of(4) {
             v.push(0);
         }
         v

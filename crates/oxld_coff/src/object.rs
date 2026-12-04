@@ -258,11 +258,15 @@ impl<'a> ObjectFile<'a> {
             count = count.saturating_sub(1);
         }
         let raw = slice(self.data, off, mul(count, RELOCATION_SIZE)?)?;
-        Ok(raw.chunks_exact(RELOCATION_SIZE).map(|r| Relocation {
-            offset: u32::from_le_bytes(r[0..4].try_into().unwrap()),
-            symbol_index: u32::from_le_bytes(r[4..8].try_into().unwrap()),
-            kind: u16::from_le_bytes(r[8..10].try_into().unwrap()),
-        }))
+        Ok(raw
+            .as_chunks::<RELOCATION_SIZE>()
+            .0
+            .iter()
+            .map(|r| Relocation {
+                offset: u32::from_le_bytes(r[0..4].try_into().unwrap()),
+                symbol_index: u32::from_le_bytes(r[4..8].try_into().unwrap()),
+                kind: u16::from_le_bytes(r[8..10].try_into().unwrap()),
+            }))
     }
 
     fn record(&self, index: u32) -> Result<&'a [u8]> {

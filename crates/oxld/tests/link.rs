@@ -454,7 +454,7 @@ fn res_file(data: &[u8]) -> Vec<u8> {
     v.extend(1033u16.to_le_bytes()); // LanguageId
     v.extend([0; 8]); // Version, Characteristics
     v.extend(data);
-    while v.len() % 4 != 0 {
+    while !v.len().is_multiple_of(4) {
         v.push(0);
     }
     v
