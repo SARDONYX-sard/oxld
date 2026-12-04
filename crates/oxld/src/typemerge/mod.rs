@@ -80,9 +80,10 @@ pub(crate) fn merge(lk: &Linker) -> MergedTypes {
 
     // Type servers: load each distinct one once, in parallel.
     // Candidates, like link.exe: the recorded path, then the PDB's file name
-    // next to the object (or its archive).
+    // next to the object (or its archive, wherever the `LIB` search found it).
     // - e.g. `C:\build\vc140.pdb` for `lib\a.lib(x.obj)`: `C:\build\vc140.pdb`,
     //   then `lib\vc140.pdb`.
+    // - e.g. the x86 CRT's `libcmt.i386.pdb`, next to `...\lib\x86\LIBCMT.lib`.
     let mut servers: Vec<(&'static str, [u8; 16], std::path::PathBuf)> = Vec::new();
     let mut file_server: Vec<Option<usize>> = vec![None; found.len()];
     for (fi, t) in found.iter().enumerate() {
@@ -95,13 +96,15 @@ pub(crate) fn merge(lk: &Linker) -> MergedTypes {
             .unwrap_or_else(|| {
                 let obj = &lk.files[FileId::from_usize(fi)].name;
                 // `lib\a.lib(x.obj)` -> `lib\a.lib`.
-                let container = obj
+                let member_of = obj
                     .strip_suffix(')')
                     .and_then(|s| s.rsplit_once('('))
-                    .map_or(obj.as_str(), |(a, _)| a);
-                let dir = std::path::Path::new(container)
-                    .parent()
-                    .unwrap_or(std::path::Path::new(""));
+                    .map(|(lib, _)| lib);
+                let container = match member_of {
+                    Some(lib) => lk.archive_path(lib).unwrap_or(std::path::Path::new(lib)),
+                    None => std::path::Path::new(obj.as_str()),
+                };
+                let dir = container.parent().unwrap_or(std::path::Path::new(""));
                 let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
                 servers.push((name, *guid, dir.join(file)));
                 servers.len() - 1

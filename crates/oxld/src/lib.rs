@@ -195,17 +195,7 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
     // the remaining phases compiled for it (see `arch`).
     match lk.machine {
         Machine::Amd64 => finish::<X64>(lk, &referenced, t),
-        Machine::I386 => {
-            // Not ported to x86 yet: its tables and symbol names differ.
-            if lk.config.guard.enabled() {
-                crate::bail!(
-                    "LINK",
-                    Lnk::MachineConflict,
-                    "/GUARD is not supported for X86 yet"
-                );
-            }
-            finish::<X86>(lk, &referenced, t)
-        }
+        Machine::I386 => finish::<X86>(lk, &referenced, t),
         m => crate::bail!(
             "LINK",
             Lnk::MachineConflict,

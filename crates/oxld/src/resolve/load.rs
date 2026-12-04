@@ -195,6 +195,16 @@ impl Linker {
         }
     }
 
+    /// The path a library was opened from, by its file name as shown in
+    /// member names: e.g. `LIBCMT.lib` (from `LIBCMT.lib(secchk.obj)`) =>
+    /// `C:\...\lib\x86\LIBCMT.lib`, found through the `LIB` search path.
+    pub(crate) fn archive_path(&self, file_name: &str) -> Option<&Path> {
+        self.archives.iter().map(|a| a.path.as_path()).find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy() == file_name)
+        })
+    }
+
     /// Registers the archive's symbol index as lazy symbols.
     fn register_archive(&mut self, path: PathBuf, ar: Archive<'static>) {
         let archive_id = self.archives.next_id();

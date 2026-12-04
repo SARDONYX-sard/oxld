@@ -42,7 +42,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use oxld_coff::consts::{IMAGE_SCN_CNT_CODE, comdat_select, sym_class};
+use oxld_coff::consts::{IMAGE_SCN_CNT_CODE, Machine, comdat_select, sym_class};
 use rustc_hash::FxHashSet;
 
 use crate::error::{Lnk, Result};
@@ -81,6 +81,9 @@ pub fn write(lk: &Linker, layout: &Layout, out: &Path, path: &Path, entry: Addr)
 fn render(lk: &Linker, layout: &Layout, out: &Path, entry: Addr) -> String {
     let mut s = String::new();
     let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+    // Hex digits of an address: 16 in a 64-bit image, 8 in a PE32 (x86) one,
+    // e.g. `0000000140001000` / `00401000`, like link.exe.
+    let w: usize = if lk.machine == Machine::I386 { 8 } else { 16 };
     // `write!` to a `String` cannot fail.
     let _ = write!(s, " {stem}\r\n\r\n");
     let _ = write!(
@@ -91,7 +94,7 @@ fn render(lk: &Linker, layout: &Layout, out: &Path, entry: Addr) -> String {
     );
     let _ = write!(
         s,
-        " Preferred load address is {:016x}\r\n\r\n",
+        " Preferred load address is {:0w$x}\r\n\r\n",
         layout.image_base
     );
 
@@ -134,9 +137,14 @@ fn render(lk: &Linker, layout: &Layout, out: &Path, entry: Addr) -> String {
     publics.sort_by(|a, b| (a.va, a.name).cmp(&(b.va, b.name)));
     statics.sort_by(|a, b| (a.va, a.name).cmp(&(b.va, b.name)));
 
-    s.push_str("\r\n  Address         Publics by Value              Rva+Base               Lib:Object\r\n\r\n");
+    // The `Lib:Object` column starts after the address column.
+    let pad = " ".repeat(w.saturating_sub(1));
+    let _ = write!(
+        s,
+        "\r\n  Address         Publics by Value              Rva+Base{pad}Lib:Object\r\n\r\n"
+    );
     for e in &publics {
-        line(&mut s, e);
+        line(&mut s, e, w);
     }
     let (sec, off) = match entry {
         Addr::Rva(rva) => position(layout, rva),
@@ -145,7 +153,7 @@ fn render(lk: &Linker, layout: &Layout, out: &Path, entry: Addr) -> String {
     let _ = write!(s, "\r\n entry point at        {sec:04x}:{off:08x}\r\n\r\n");
     s.push_str(" Static symbols\r\n\r\n");
     for e in &statics {
-        line(&mut s, e);
+        line(&mut s, e, w);
     }
 
     // --- Exports (`/MAPINFO:EXPORTS`) --------------------------------------------
@@ -164,11 +172,12 @@ fn render(lk: &Linker, layout: &Layout, out: &Path, entry: Addr) -> String {
     s
 }
 
-/// ` 0001:00000010       add1                       0000000140001010 f   hello.obj`.
-fn line(s: &mut String, e: &Entry) {
+/// ` 0001:00000010       add1                       0000000140001010 f   hello.obj`
+/// (`w` address digits: 16, or 8 on x86, e.g. `00401010`).
+fn line(s: &mut String, e: &Entry, w: usize) {
     let _ = write!(
         s,
-        " {:04x}:{:08x}       {:<26} {:016x} {} {} {}\r\n",
+        " {:04x}:{:08x}       {:<26} {:0w$x} {} {} {}\r\n",
         e.section,
         e.offset,
         e.name,

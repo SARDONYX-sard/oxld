@@ -1053,7 +1053,18 @@ fn msvc_x86_delay_load() {
 /// pointer is first its load thunk, which must be a valid target.
 #[test]
 fn msvc_guard_cf_delay_load() {
-    compare_with_link_exe(
+    guard_cf_delay_load_on(Target::X64);
+}
+
+/// x86: the guard symbols are `_`-prefixed (`___guard_fids_table`).
+#[test]
+fn msvc_x86_guard_cf_delay_load() {
+    guard_cf_delay_load_on(Target::X86);
+}
+
+fn guard_cf_delay_load_on(target: Target) {
+    compare_with_link_exe_on(
+        target,
         &["cfg_delay.c"],
         &["/O2", "/MD", "/guard:cf"],
         &[
@@ -1071,9 +1082,24 @@ fn msvc_guard_cf_delay_load() {
 /// a call into the middle of a function terminates the process.
 #[test]
 fn msvc_guard_cf() {
-    compare_with_link_exe(&["cfg.c"], &["/O2", "/MT", "/guard:cf"], &["/GUARD:CF"]);
+    guard_cf_on(Target::X64);
+}
 
-    let Some(env) = msvc_env() else {
+#[test]
+fn msvc_x86_guard_cf() {
+    guard_cf_on(Target::X86);
+}
+
+/// [`msvc_guard_cf`] for `target`.
+fn guard_cf_on(target: Target) {
+    compare_with_link_exe_on(
+        target,
+        &["cfg.c"],
+        &["/O2", "/MT", "/guard:cf"],
+        &["/GUARD:CF"],
+    );
+
+    let Some(env) = msvc_env_for(target) else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -1390,7 +1416,18 @@ fn normalized_rsrc(image: &[u8]) -> Vec<u8> {
 /// a struct type (merged from `.debug$T`), exactly as with link.exe's PDB.
 #[test]
 fn msvc_pdb_symbols_and_lines() {
-    let Some(env) = msvc_env() else {
+    pdb_symbols_and_lines_on(Target::X64);
+}
+
+/// x86: `S_COMPILE3` machine, `_`-prefixed publics, 32-bit addresses.
+#[test]
+fn msvc_x86_pdb_symbols_and_lines() {
+    pdb_symbols_and_lines_on(Target::X86);
+}
+
+/// [`msvc_pdb_symbols_and_lines`] for `target`.
+fn pdb_symbols_and_lines_on(target: Target) {
+    let Some(env) = msvc_env_for(target) else {
         eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
         return;
     };
@@ -1418,7 +1455,11 @@ fn msvc_pdb_symbols_and_lines() {
                 "dbghelp.lib",
                 &out_arg,
             ];
-            msvc(env, dir.path(), linker, &args);
+            let linked = msvc(env, dir.path(), linker, &args);
+            // The CRT's type server PDBs (e.g. `libcmt.i386.pdb`) are found
+            // next to the libraries, wherever `LIB` points.
+            let stderr = String::from_utf8_lossy(&linked.stderr);
+            assert!(!stderr.contains("LNK4099"), "{exe}: {stderr}");
             let out = run(&dir.path().join(exe));
             assert!(out.status.success(), "{exe}: {out:?}");
             outputs.push(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"));
@@ -1539,7 +1580,17 @@ fn clang_cl(env: &HashMap<String, String>) -> Option<PathBuf> {
 /// - oxld: `bitcode` sources compiled by `clang-cl -flto` (LLVM bitcode),
 ///   the others by cl.exe, all linked by oxld (which runs LTO).
 fn compare_lto_with_link_exe(sources: &[&str], bitcode: &[&str], cflags: &[&str]) {
-    let Some(env) = msvc_env() else {
+    compare_lto_with_link_exe_on(Target::X64, sources, bitcode, cflags);
+}
+
+/// [`compare_lto_with_link_exe`] for `target`.
+fn compare_lto_with_link_exe_on(
+    target: Target,
+    sources: &[&str],
+    bitcode: &[&str],
+    cflags: &[&str],
+) {
+    let Some(env) = msvc_env_for(target) else {
         eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
         return;
     };
@@ -1573,7 +1624,12 @@ fn compare_lto_with_link_exe(sources: &[&str], bitcode: &[&str], cflags: &[&str]
     link_args.extend(&objs);
     msvc(env, dir.path(), "link.exe", &link_args);
 
-    compile(clang.to_str().unwrap(), &["-flto"], bitcode);
+    // clang-cl targets x64 unless told otherwise (`-m32` = i686).
+    let clang_flags: &[&str] = match target {
+        Target::X64 => &["-flto"],
+        Target::X86 => &["-flto", "-m32"],
+    };
+    compile(clang.to_str().unwrap(), clang_flags, bitcode);
     let out = oxld()
         .env_clear()
         .envs(env)
@@ -1618,6 +1674,18 @@ fn lto_cpp_all_bitcode() {
 #[test]
 fn lto_cpp_mixed_with_native_object() {
     compare_lto_with_link_exe(
+        &["cpp_main.cpp", "cpp_join.cpp"],
+        &["cpp_join.cpp"],
+        &["/O2", "/EHsc", "/MD"],
+    );
+}
+
+/// x86 LTO: the bitcode's `i686` triple selects the machine; LLVM emits
+/// `_`-prefixed names.
+#[test]
+fn lto_x86_cpp_mixed_with_native_object() {
+    compare_lto_with_link_exe_on(
+        Target::X86,
         &["cpp_main.cpp", "cpp_join.cpp"],
         &["cpp_join.cpp"],
         &["/O2", "/EHsc", "/MD"],
