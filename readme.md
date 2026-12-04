@@ -92,8 +92,8 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
 - Image header: `/BASE` `/FIXED` `/DYNAMICBASE` `/HIGHENTROPYVA` `/NXCOMPAT`
   `/LARGEADDRESSAWARE` `/TSAWARE` `/STACK` `/HEAP` `/VERSION` `/OSVERSION`
   `/RELEASE` (checksum) `/CETCOMPAT` `/DEPENDENTLOADFLAG` `/FUNCTIONPADMIN`
-- Libraries and symbols: `/LIBPATH` `/DEFAULTLIB` `/NODEFAULTLIB` `/INCLUDE`
-  `/ALTERNATENAME` `/MERGE` `/FORCE`
+- Libraries and symbols: `/LIBPATH` `/DEFAULTLIB` `/NODEFAULTLIB` `/WHOLEARCHIVE`
+  `/INCLUDE` `/ALTERNATENAME` `/MERGE` `/FORCE`
 - Optimization: `/OPT:REF` `/OPT:NOREF` `/OPT:ICF` `/OPT:NOICF`
 - Security: `/GUARD:{CF|NO|LONGJMP|NOLONGJMP|EHCONT|NOEHCONT}`
 - LTO: `/OPT:LLDLTO=N` `/MLLVM` `/LTOLIBRARY`
@@ -103,50 +103,10 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
 
 Unknown options print warning `LNK4044` and are ignored, like link.exe.
 
-## Using oxld with Rust (cargo)
+## Using oxld with build tools
 
-Install oxld:
-
-```console
-cargo install --git https://github.com/SARDONYX-sard/oxld oxld
-```
-
-Then make it the linker for the MSVC target, either per project in
-`.cargo/config.toml`:
-
-```toml
-[target.x86_64-pc-windows-msvc]
-linker = "oxld" # or an absolute path to oxld.exe
-```
-
-or for one shell with an environment variable:
-
-```console
-set CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=oxld
-cargo build --release
-```
-
-rustc passes link.exe-style arguments and finds the Windows SDK and MSVC
-libraries itself, so a Visual Studio developer prompt is not needed. Binaries,
-`cdylib`s and proc-macros link.
-
-### Cross-language LTO with Rust
-
-With `-Clinker-plugin-lto`, rustc writes LLVM bitcode instead of machine code
-and oxld optimizes it at link time, also together with C/C++ compiled by
-`clang-cl -flto`:
-
-```toml
-# .cargo/config.toml
-[target.x86_64-pc-windows-msvc]
-linker = "oxld"
-rustflags = ["-Clinker-plugin-lto"]
-```
-
-oxld needs an `LTO.dll` from an LLVM at least as new as rustc's (see
-`rustc -vV`, line `LLVM version`). Outside a developer prompt Visual Studio's
-`LTO.dll` is not found automatically: point `OXLD_LTO_LIBRARY` at one, or add
-`-Clink-arg=/LTOLIBRARY:<path>` to `rustflags`.
+- [cargo (Rust)](docs/usage/cargo.md), including cross-language LTO
+- [xmake](docs/usage/xmake.md)
 
 ## Using oxld as a library
 
