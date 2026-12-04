@@ -26,15 +26,13 @@ jobs:
       matrix:
         target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: $/.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
+          cache-key: release-${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }} -p oxld
       - name: Package
         shell: pwsh
@@ -46,7 +44,7 @@ jobs:
           Compress-Archive -Path dist/$name -DestinationPath dist/$name.zip
           (Get-FileHash dist/$name.zip -Algorithm SHA256).Hash.ToLower() + "  $name.zip" |
             Out-File -Encoding ascii dist/$name.zip.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-${{ matrix.target }}
           path: |
@@ -59,7 +57,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: release-*
           merge-multiple: true

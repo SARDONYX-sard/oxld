@@ -18,14 +18,23 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  # Every action (also inside .github/actions/*) must be pinned in actions.lock.
+  # After changing any `uses:`, run `gh actions-lock` and commit the lockfile.
+  actions-lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: github/gh-actions-lock@verify/v0.5.1
+
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-rust
         with:
           components: rustfmt
+          cache-key: fmt
       - run: cargo fmt --all --check
 
   clippy:
@@ -36,11 +45,11 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-rust
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+          cache-key: clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
@@ -54,42 +63,46 @@ jobs:
         # portable (it can produce Windows images from any host, like lld-link).
         os: [windows-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-targets
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-rust
+        with:
+          cache-key: test
+      # https://nexte.st/docs/installation/pre-built-binaries/#using-nextest-in-github-actions
+      - name: Install nextest (parallel test runner)
+        uses: taiki-e/install-action@v2.90.11
+        with:
+          tool: nextest
+      - run: cargo nextest run --workspace --all-targets --no-fail-fast
+      # nextest does not run doctests.
       - run: cargo test --workspace --doc
 
   msrv:
     name: MSRV (1.88)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-rust
+        with:
+          toolchain: "1.88"
+          cache-key: msrv
       - run: cargo check --workspace --all-targets
 
+  # Runs in parallel with the checks above.
   build:
     name: build (${{ matrix.target }})
-    needs: [fmt, clippy, test]
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p oxld
-        if: hashFiles('Cargo.lock') != ''
+          cache-key: build-${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }} -p oxld
-        if: hashFiles('Cargo.lock') == ''
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: oxld-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/oxld.exe
