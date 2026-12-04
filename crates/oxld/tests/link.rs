@@ -426,6 +426,54 @@ fn dll_export_and_import_library() {
     assert!(!dir.path().join("math2.lib").exists());
 }
 
+/// `/MAP`: section pieces, symbols with their object, the entry point and
+/// (`/MAPINFO:EXPORTS`) the exports, in link.exe's format.
+#[test]
+fn map_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0x8d, 0x04, 0x11, 0xc3]);
+    b.add_symbol("add_impl", 0, t as i32, sym_class::EXTERNAL);
+    let e = b.add_section(".text", TEXT, &[0xb8, 1, 0, 0, 0, 0xc3]);
+    b.add_symbol("dll_entry", 0, e as i32, sym_class::EXTERNAL);
+    b.add_symbol("local_label", 4, t as i32, sym_class::STATIC);
+    write(dir.path(), "math.obj", &b.build());
+    link_ok(
+        dir.path(),
+        &[
+            "/DLL",
+            "/ENTRY:dll_entry",
+            "/EXPORT:add=add_impl,@3",
+            "/OUT:math.dll",
+            "/MAP",
+            "/MAPINFO:EXPORTS",
+            "math.obj",
+        ],
+    );
+    let map = std::fs::read_to_string(dir.path().join("math.map")).unwrap();
+    // The two `.text` pieces are 16-byte aligned: `dll_entry` is at 0x10.
+    for expected in [
+        " math\r\n",
+        " Preferred load address is 0000000180000000\r\n",
+        " 0001:00000000 00000016H .text                   CODE\r\n",
+        " 0000:00000000       __ImageBase                0000000180000000     <linker-defined>\r\n",
+        " 0001:00000000       add_impl                   0000000180001000     math.obj\r\n",
+        " 0001:00000010       dll_entry                  0000000180001010     math.obj\r\n",
+        " entry point at        0001:00000010\r\n",
+        " Static symbols\r\n\r\n 0001:00000004       local_label                0000000180001004     math.obj\r\n",
+        "        3    add_impl\r\n               exported name: add\r\n",
+    ] {
+        assert!(map.contains(expected), "{expected:?} not in:\n{map}");
+    }
+
+    // A name given to /MAP is used as is.
+    link_ok(
+        dir.path(),
+        &["/DLL", "/NOENTRY", "/MAP:x.txt", "/OUT:m2.dll", "math.obj"],
+    );
+    assert!(dir.path().join("x.txt").exists());
+}
+
 #[test]
 fn undefined_export_is_lnk2001() {
     let dir = tempfile::tempdir().unwrap();

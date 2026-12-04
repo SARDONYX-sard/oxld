@@ -101,6 +101,8 @@ pub struct Import {
     pub imp_sym: SymId,
     /// The thunk symbol `X`, for code imports.
     pub thunk_sym: Option<SymId>,
+    /// The import library member it came from, e.g. `kernel32.lib(KERNEL32.dll)`.
+    pub source: String,
 }
 
 struct ArchiveFile {
@@ -404,6 +406,7 @@ impl Linker {
             kind: imp.kind,
             imp_sym,
             thunk_sym,
+            source: display.to_string(),
         });
         Ok(())
     }

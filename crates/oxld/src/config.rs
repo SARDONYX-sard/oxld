@@ -431,6 +431,20 @@ pub struct Config {
     /// - Range: flag. Default off.
     pub cet_compat: bool,
 
+    /// `/MAP[:filename]`
+    ///
+    /// - Meaning: write a map file: the address and origin (object or
+    ///   library member) of every section piece and symbol (see [`crate::map`]).
+    /// - Action: written after the image.
+    /// - Range: path. Default without a name: the output path with `.map`.
+    /// - e.g. `/MAP` => `app.map` next to `app.exe`.
+    pub map: Option<PathBuf>,
+
+    /// `/MAPINFO:EXPORTS`
+    ///
+    /// - Meaning: also list the exports (ordinal and name) in the map file.
+    pub map_exports: bool,
+
     /// `/GUARD:{CF|NO|LONGJMP|NOLONGJMP|EHCONT|NOEHCONT}[,...]`
     ///
     /// - Meaning: Control Flow Guard (CFG). Windows then checks every indirect
@@ -521,6 +535,8 @@ impl Default for Config {
             dependent_load_flag: None,
             cet_compat: false,
             guard: Guard::default(),
+            map: None,
+            map_exports: false,
             release: false,
             function_pad_min: 0,
             diag: Diag::default(),
@@ -798,6 +814,21 @@ impl Config {
                 }
                 "cetcompat" => c.cet_compat = !value.is_some_and(|v| v.eq_ignore_ascii_case("no")),
                 "guard" => c.guard.parse(req()?)?,
+                // An empty path stands for "the output name with `.map`",
+                // which is only known after parsing (see `lib.rs`).
+                "map" => c.map = Some(PathBuf::from(value.unwrap_or_default())),
+                "mapinfo" => {
+                    let v = req()?;
+                    if v.eq_ignore_ascii_case("exports") {
+                        c.map_exports = true;
+                    } else {
+                        c.diag.warn(
+                            "LINK",
+                            Lnk::InvalidValueIgnored,
+                            format_args!("invalid value '{v}', must be 'EXPORTS'; option ignored"),
+                        );
+                    }
+                }
                 "release" => c.release = true,
                 "functionpadmin" => {
                     c.function_pad_min = match value {
@@ -908,8 +939,6 @@ impl Config {
                 | "ltcg"
                 | "debugtype"
                 | "natvis"
-                | "map"
-                | "mapinfo"
                 | "profile"
                 | "nocoffgrpinfo"
                 | "emittoolversioninfo"

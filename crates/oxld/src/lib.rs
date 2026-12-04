@@ -52,6 +52,7 @@ mod ids;
 mod imports;
 mod layout;
 mod lto;
+mod map;
 mod pdb;
 mod resolve;
 mod resources;
@@ -212,6 +213,14 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
         );
     }
     exports::write_import_library(&lk, &out)?;
+    if let Some(map) = &lk.config.map {
+        let path = if map.as_os_str().is_empty() {
+            out.with_extension("map")
+        } else {
+            map.clone()
+        };
+        map::write(&lk, &layout, &out, &path, entry)?;
+    }
     t.phase("write");
     if let Some(guid) = guid {
         pdb::write(&lk, &layout, guid)?;

@@ -76,6 +76,7 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
   (including `/Zi` type servers)
 - Control Flow Guard (`/GUARD:CF`): valid call target, address-taken IAT,
   `longjmp` and EH continuation tables, including delay-load thunks
+- map files (`/MAP`) in link.exe's format
 
 #### Options
 
@@ -90,7 +91,7 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
 - Optimization: `/OPT:REF` `/OPT:NOREF` `/OPT:ICF` `/OPT:NOICF`
 - Security: `/GUARD:{CF|NO|LONGJMP|NOLONGJMP|EHCONT|NOEHCONT}`
 - LTO: `/OPT:LLDLTO=N` `/MLLVM` `/LTOLIBRARY`
-- Debug info: `/DEBUG` `/PDB` `/PDBALTPATH`
+- Debug info: `/DEBUG` `/PDB` `/PDBALTPATH` `/MAP[:file]` `/MAPINFO:EXPORTS`
 - Diagnostics: `/VERBOSE` `/TIME` `/WX[:NO|:nnnn,...]` `/IGNORE:nnnn,...`
 - Reproducible output: `/Brepro`
 
