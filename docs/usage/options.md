@@ -150,16 +150,20 @@ Compilers embed some options in objects, e.g. `cl /MT` adds
 - `/FAILIFMISMATCH:key=value`: error `LNK2038` if two objects disagree, e.g.
   on `_ITERATOR_DEBUG_LEVEL`.
 - `/GUARDSYM:symbol[,flags]`: Control Flow Guard flags for a symbol.
+- `/SUBSYSTEM`, `/ENTRY`, `/STACK`, `/HEAP`, e.g. a GUI program's
+  `#pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup")`.
+  As with link.exe:
+  - `/SUBSYSTEM` overrides the command line, and a later object an
+    earlier one; its version only if it has one.
+  - `/ENTRY`: the first one wins (the command line's, else the first
+    object's). A different one later is ignored with warning `LNK4258`.
+  - `/STACK`, `/HEAP`: the command line wins, else the first object's.
 
 These are accepted and ignored; any other option warns `LNK4229`:
 
 | Option               | Kind            | Why                                                                                                                 |
 | -------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `/SECTION`           | Not implemented | Section attributes are not changed, e.g. `#pragma comment(linker, "/SECTION:.shared,RWS")` makes no shared section. |
-| `/ENTRY`             | Not implemented | link.exe takes the entry point from `.drectve` too; oxld only from the command line or by inference.                |
-| `/SUBSYSTEM`         | Not implemented | Likewise: only from the command line or by inference.                                                               |
-| `/STACK`             | Not implemented | Likewise: only from the command line.                                                                               |
-| `/HEAP`              | Not implemented | Likewise: only from the command line.                                                                               |
 | `/DISALLOWLIB`       | Not implemented | Should fail the link if the named library is used; the check is skipped (the output is the same).                   |
 | `/RELEASE`           | Not implemented | Only from the command line. Rarely found in objects.                                                                |
 | `/OPT`               | Not implemented | Only from the command line. Rarely found in objects.                                                                |

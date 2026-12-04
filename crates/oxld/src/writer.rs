@@ -730,7 +730,9 @@ fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: A
     // SizeOfStackReserve, SizeOfStackCommit, SizeOfHeapReserve,
     // SizeOfHeapCommit: pointer-sized. Then LoaderFlags (reserved) and
     // NumberOfRvaAndSizes, followed by the data directories.
-    let sizes = [cfg.stack.0, cfg.stack.1, cfg.heap.0, cfg.heap.1];
+    let stack = cfg.stack.unwrap_or(crate::config::DEFAULT_STACK_HEAP);
+    let heap = cfg.heap.unwrap_or(crate::config::DEFAULT_STACK_HEAP);
+    let sizes = [stack.0, stack.1, heap.0, heap.1];
     let dirs_off = if pe32 {
         for (i, v) in sizes.into_iter().enumerate() {
             // `/STACK` and `/HEAP` values fit in 32 bits for a 32-bit image.

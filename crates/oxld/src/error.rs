@@ -156,6 +156,8 @@ pub enum Lnk {
     PdbMissingDebugInfo = 4204,
     /// "invalid directive 'directive' encountered; ignored".
     InvalidDirective = 4229,
+    /// "directive '/ENTRY:x' not compatible with switch '/ENTRY:y'; ignored".
+    DirectiveNotCompatible = 4258,
 }
 
 impl Lnk {

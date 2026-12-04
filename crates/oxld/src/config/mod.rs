@@ -28,6 +28,9 @@ pub use guard::Guard;
 pub(crate) use values::parse_size_pair;
 pub use values::{normalize_lib_name, parse_int};
 
+/// `/STACK` and `/HEAP` when not given: (reserve, commit) = (1 MiB, 4 KiB).
+pub const DEFAULT_STACK_HEAP: (u64, u64) = (0x10_0000, 0x1000);
+
 /// Every option oxld understands, after parsing.
 ///
 /// Each field documents:
@@ -243,14 +246,16 @@ pub struct Config {
     /// - Range: bytes, decimal or `0x` hex; commit <= reserve.
     ///   Default reserve 1 MiB (0x100000), commit 4 KiB (0x1000).
     /// - e.g. `/STACK:0x800000` => 8 MiB stack (deep recursion).
-    pub stack: (u64, u64),
+    /// - `None`: not given ([`DEFAULT_STACK_HEAP`]); then an object's
+    ///   `.drectve` may set it.
+    pub stack: Option<(u64, u64)>,
 
     /// `/HEAP:reserve[,commit]`
     ///
     /// - Meaning/Action: like `/STACK` but for the default process heap
     ///   (`SizeOfHeapReserve`/`SizeOfHeapCommit`).
     /// - Range: same as `/STACK`. Default 1 MiB / 4 KiB.
-    pub heap: (u64, u64),
+    pub heap: Option<(u64, u64)>,
 
     /// `/LIBPATH:dir` (repeatable)
     ///
@@ -556,8 +561,8 @@ impl Default for Config {
             large_address_aware: None,
             fixed: false,
             ts_aware: true,
-            stack: (0x10_0000, 0x1000),
-            heap: (0x10_0000, 0x1000),
+            stack: None,
+            heap: None,
             libpaths: Vec::new(),
             default_libs: Vec::new(),
             no_default_libs_all: false,

@@ -396,11 +396,11 @@ pub fn load_def_file(config: &mut Config) -> Result<()> {
         config.out = def.output_name.map(Into::into);
     }
     config.image_base = config.image_base.or(def.base);
-    if let Some(s) = def.stack {
-        config.stack = s;
+    if def.stack.is_some() {
+        config.stack = def.stack;
     }
-    if let Some(h) = def.heap {
-        config.heap = h;
+    if def.heap.is_some() {
+        config.heap = def.heap;
     }
     // `.def` exports come before `/EXPORT` options; both have the same priority.
     let mut exports = def.exports;

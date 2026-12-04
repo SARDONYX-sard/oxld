@@ -72,6 +72,20 @@ fn directives() {
 }
 
 #[test]
+fn subsystem_entry_stack_heap_directives() {
+    let d = Directives::parse(
+        "gui.obj",
+        r#"/SUBSYSTEM:WINDOWS,6.02 /ENTRY:"mainCRTStartup" /STACK:0x200000 /HEAP:0x300000,0x3000"#,
+        &Diag::default(),
+    )
+    .unwrap();
+    assert_eq!(d.subsystem, Some((Subsystem::WindowsGui, Some((6, 2)))));
+    assert_eq!(d.entry.as_deref(), Some("mainCRTStartup"));
+    assert_eq!(d.stack, Some((0x20_0000, 0x1000)));
+    assert_eq!(d.heap, Some((0x30_0000, 0x3000)));
+}
+
+#[test]
 fn guardsym_directive() {
     use super::directives::GuardSym;
     let d = Directives::parse(

@@ -1,10 +1,12 @@
 //! Linker directives: options embedded in object files (`.drectve`).
 
+use oxld_coff::consts::Subsystem;
+
 use crate::diag::Diag;
 use crate::error::Lnk;
 use crate::error::Result;
 
-use super::values::{parse_pair, split_option};
+use super::values::{parse_pair, parse_size_pair, parse_subsystem, split_option};
 
 /// Effects of one object file's `.drectve` section.
 ///
@@ -27,6 +29,16 @@ pub struct Directives {
     pub manifest_dependencies: Vec<String>,
     /// `/GUARDSYM:symbol,flags`: Control Flow Guard flags for a function.
     pub guard_syms: Vec<GuardSym>,
+    /// `/ENTRY:symbol`, e.g. from
+    /// `#pragma comment(linker, "/ENTRY:mainCRTStartup")`.
+    pub entry: Option<String>,
+    /// `/SUBSYSTEM:name[,version]`, e.g. a GUI program's
+    /// `#pragma comment(linker, "/SUBSYSTEM:WINDOWS")`.
+    pub subsystem: Option<(Subsystem, Option<(u16, u16)>)>,
+    /// `/STACK:reserve[,commit]`.
+    pub stack: Option<(u64, u64)>,
+    /// `/HEAP:reserve[,commit]`.
+    pub heap: Option<(u64, u64)>,
 }
 
 /// One `/GUARDSYM:symbol,flags` directive. e.g. the CRT's `longjmp` object
@@ -83,10 +95,14 @@ impl Directives {
                         format!("invalid directive '{arg}' encountered; ignored"),
                     ),
                 },
+                "entry" if !v.is_empty() => d.entry = Some(v.to_string()),
+                "subsystem" => d.subsystem = Some(parse_subsystem(v)?),
+                "stack" => d.stack = Some(parse_size_pair("STACK", v, 0x1000)?),
+                "heap" => d.heap = Some(parse_size_pair("HEAP", v, 0x1000)?),
                 // TODO: /SECTION.
-                "section" | "editandcontinue" | "throwingnew" | "disallowlib" | "entry"
-                | "subsystem" | "stack" | "heap" | "release" | "incremental" | "opt" | "ignore"
-                | "cetcompat" | "inferasanlibs" | "dependentloadflag" => {}
+                "section" | "editandcontinue" | "throwingnew" | "disallowlib" | "release"
+                | "incremental" | "opt" | "ignore" | "cetcompat" | "inferasanlibs"
+                | "dependentloadflag" => {}
                 _ => diag.warn(
                     origin,
                     Lnk::InvalidDirective,

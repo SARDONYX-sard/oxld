@@ -29,6 +29,39 @@ impl Linker {
         for lib in d.default_libs {
             self.request_default_lib(lib);
         }
+        // Precedence, as found with link.exe:
+        // - `/SUBSYSTEM`: the directive wins over the command line, and a
+        //   later object over an earlier one; its version only if it has
+        //   one. e.g. `/SUBSYSTEM:CONSOLE,6.03` on the command line and
+        //   `/SUBSYSTEM:WINDOWS` in an object => WINDOWS, version 6.03.
+        // - `/ENTRY`: the first one wins (the command line's, else the first
+        //   object's); a different one later is ignored with LNK4258.
+        // - `/STACK`, `/HEAP`: the command line wins, silently.
+        if let Some((subsystem, version)) = d.subsystem {
+            self.config.subsystem = Some(subsystem);
+            if version.is_some() {
+                self.config.subsystem_version = version;
+            }
+        }
+        if let Some(entry) = d.entry {
+            match &self.config.entry {
+                None => self.config.entry = Some(entry),
+                Some(first) if *first != entry => self.config.diag.warn(
+                    origin,
+                    Lnk::DirectiveNotCompatible,
+                    format_args!(
+                        "directive '/ENTRY:{entry}' not compatible with switch '/ENTRY:{first}'; ignored"
+                    ),
+                ),
+                Some(_) => {}
+            }
+        }
+        if self.config.stack.is_none() {
+            self.config.stack = d.stack;
+        }
+        if self.config.heap.is_none() {
+            self.config.heap = d.heap;
+        }
         for g in d.guard_syms {
             let (id, _) = self.symtab.intern(leak(g.symbol));
             self.guard_syms.push((id, g.suppressed));

@@ -527,6 +527,84 @@ fn whole_archive_loads_unreferenced_members() {
     }
 }
 
+/// `/SUBSYSTEM`, `/ENTRY`, `/STACK` and `/HEAP` in `.drectve`, as a GUI
+/// program's `#pragma comment(linker, ...)` puts them, with link.exe's
+/// precedence over the command line.
+#[test]
+fn drectve_subsystem_entry_stack_heap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xb8, 42, 0, 0, 0, 0xc3]); // mov eax, 42; ret
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    b.add_section(
+        ".drectve",
+        IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE,
+        b" /SUBSYSTEM:WINDOWS,6.02 /ENTRY:start /STACK:0x200000,0x2000 /HEAP:0x300000 ",
+    );
+    write(dir.path(), "gui.obj", &b.build());
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xc3]);
+    b.add_symbol("other", 0, t as i32, sym_class::EXTERNAL);
+    b.add_section(
+        ".drectve",
+        IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE,
+        b" /ENTRY:other ",
+    );
+    write(dir.path(), "other.obj", &b.build());
+
+    // Only the directives.
+    link_ok(dir.path(), &["/OUT:a.exe", "gui.obj"]);
+    let exe = dir.path().join("a.exe");
+    assert_eq!(run(&exe).status.code(), Some(42), "entry point from /ENTRY");
+    let image = std::fs::read(&exe).unwrap();
+    assert_eq!(opt_u16(&image, 68), 2, "WINDOWS");
+    assert_eq!((opt_u16(&image, 48), opt_u16(&image, 50)), (6, 2));
+    assert_eq!(
+        (opt_u32(&image, 72), opt_u32(&image, 80)),
+        (0x20_0000, 0x2000)
+    );
+    assert_eq!(
+        (opt_u32(&image, 88), opt_u32(&image, 96)),
+        (0x30_0000, 0x1000)
+    );
+
+    // The directive's /SUBSYSTEM (with its version) beats the command
+    // line's; the command line's /STACK beats the directive's; the first
+    // /ENTRY wins, a later one warns.
+    let out = oxld()
+        .current_dir(dir.path())
+        .args([
+            "/OUT:b.exe",
+            "/SUBSYSTEM:CONSOLE,6.03",
+            "/STACK:0x500000",
+            "gui.obj",
+            "other.obj",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        output.contains(
+            "other.obj : warning LNK4258: directive '/ENTRY:other' not compatible with switch '/ENTRY:start'; ignored"
+        ),
+        "{output}"
+    );
+    let exe = dir.path().join("b.exe");
+    assert_eq!(run(&exe).status.code(), Some(42));
+    let image = std::fs::read(&exe).unwrap();
+    assert_eq!(opt_u16(&image, 68), 2, "WINDOWS");
+    assert_eq!((opt_u16(&image, 48), opt_u16(&image, 50)), (6, 2));
+    assert_eq!(
+        (opt_u32(&image, 72), opt_u32(&image, 80)),
+        (0x50_0000, 0x1000)
+    );
+}
+
 #[test]
 fn undefined_export_is_lnk2001() {
     let dir = tempfile::tempdir().unwrap();

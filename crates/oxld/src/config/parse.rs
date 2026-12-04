@@ -147,8 +147,8 @@ impl Config {
                 "largeaddressaware" => c.large_address_aware = Some(yes_no(value)),
                 "fixed" => c.fixed = yes_no(value),
                 "tsaware" => c.ts_aware = yes_no(value),
-                "stack" => c.stack = parse_size_pair("STACK", req()?, 0x1000)?,
-                "heap" => c.heap = parse_size_pair("HEAP", req()?, 0x1000)?,
+                "stack" => c.stack = Some(parse_size_pair("STACK", req()?, 0x1000)?),
+                "heap" => c.heap = Some(parse_size_pair("HEAP", req()?, 0x1000)?),
                 "libpath" => c.libpaths.push(PathBuf::from(req()?)),
                 "defaultlib" => c.default_libs.push(req()?.to_string()),
                 "nodefaultlib" => match value {
