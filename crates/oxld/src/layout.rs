@@ -37,6 +37,7 @@ use oxld_coff::consts::{
 };
 use rustc_hash::FxHashMap;
 
+use crate::arch::Arch;
 use crate::error::Lnk;
 use crate::error::Result;
 use crate::exports::ExportTable;
@@ -375,8 +376,8 @@ pub fn headers_size(num_sections: u32) -> u32 {
     raw.wrapping_add(FILE_ALIGN - 1) & !(FILE_ALIGN - 1)
 }
 
-pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Layout> {
-    let imports = ImportTables::build(lk, referenced)?;
+pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Layout> {
+    let imports = ImportTables::build::<A>(lk, referenced)?;
     let mut chunks: IndexVec<ChunkId, Chunk> = IndexVec::new();
 
     // 1. Collect chunks.

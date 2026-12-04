@@ -37,6 +37,7 @@
 
 use oxld_coff::bytes::{put_u32, put_u64};
 
+use crate::arch::{Arch, fill_code};
 use crate::delayimp::DelayTables;
 use crate::error::Lnk;
 use crate::error::Result;
@@ -52,8 +53,6 @@ pub const NO_OFFSET: u32 = u32::MAX;
 const PTR: u32 = 8;
 /// Size of one Import Directory Table entry.
 const IDT_ENTRY: u32 = 20;
-/// Size of one x64 thunk: `FF 25 <rel32>` (6 bytes) padded to 8 with `int3`.
-pub const THUNK_SIZE: u32 = 8;
 
 /// Imports grouped by DLL plus all offsets *within the `.idata` chunk*.
 #[derive(Debug, Default)]
@@ -125,7 +124,7 @@ impl ImportTables {
     /// Groups the *used* imports by DLL and computes the table layout.
     ///
     /// `referenced[sym]` says whether a symbol is the target of some relocation.
-    pub fn build(lk: &Linker, referenced: &IndexVec<SymId, bool>) -> Result<Self> {
+    pub fn build<A: Arch>(lk: &Linker, referenced: &IndexVec<SymId, bool>) -> Result<Self> {
         let n = lk.imports.len();
         let mut t = Self {
             iat_slot: IndexVec::from_vec(vec![NO_OFFSET; n]),
@@ -158,7 +157,7 @@ impl ImportTables {
                 t.thunk_off[i] = t.thunks_size;
                 // Cannot overflow in practice: 2^29 thunks would be needed;
                 // `saturating_add` keeps a hypothetical overflow from wrapping to a small offset.
-                t.thunks_size = t.thunks_size.saturating_add(THUNK_SIZE);
+                t.thunks_size = t.thunks_size.saturating_add(A::THUNK_SIZE);
             }
             if is_delayed(imp.dll) {
                 delayed.push(i);
@@ -292,32 +291,25 @@ impl ImportTables {
         }
     }
 
-    /// Fills the thunk chunk (`buf` = [`Self::thunks_size`] bytes at `thunks_rva`).
-    ///
-    /// Each thunk: `FF 25 <disp32>` = `jmp qword ptr [rip + disp32]`, where
-    /// `disp32 = IAT slot RVA - (thunk RVA + 6)` (RIP points past the 6-byte instruction).
+    /// Fills the thunk chunk (`buf` = [`Self::thunks_size`] bytes at `thunks_rva`)
+    /// with one [`Arch::write_import_thunk`] per used code import, e.g. x64
+    /// `jmp qword ptr [rip + disp32]` to its IAT slot.
     /// `slot_rva(i)` is the RVA of import `i`'s IAT slot (normal or delay).
-    pub fn write_thunks(
+    pub fn write_thunks<A: Arch>(
         &self,
         buf: &mut [u8],
         thunks_rva: u32,
         slot_rva: impl Fn(ImportId) -> u32,
     ) {
-        buf.fill(0xcc); // int3 padding
+        fill_code::<A>(buf);
         for (i, &off) in self.thunk_off.iter_enumerated() {
             if off == NO_OFFSET {
                 continue;
             }
-            let slot_rva = slot_rva(i);
-            let next_ip = thunks_rva.wrapping_add(off).wrapping_add(6);
-            // wrapping: the displacement is a two's-complement 32-bit value; the
-            // whole image is < 4 GiB so it always fits (i32 range is checked by
-            // the image size limit).
-            let disp = slot_rva.wrapping_sub(next_ip);
-            let t = &mut buf[off as usize..][..6];
-            t[0] = 0xff;
-            t[1] = 0x25;
-            put_u32(t, 2, disp);
+            // In-chunk offset: the chunk is part of the image (< 2 GiB), no wrap.
+            let thunk_rva = thunks_rva.wrapping_add(off);
+            let t = &mut buf[off as usize..][..A::THUNK_SIZE as usize];
+            A::write_import_thunk(t, thunk_rva, slot_rva(i));
         }
     }
 }

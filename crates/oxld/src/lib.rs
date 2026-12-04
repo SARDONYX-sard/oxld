@@ -42,6 +42,7 @@
 //! The library/executable split follows mold (`elf/lib.rs`, `cli/main.rs`).
 //! SPDX-License-Identifier: MIT (mold: elf/lib.rs, cli/main.rs)
 
+mod arch;
 mod cmdline;
 mod config;
 mod delayimp;
@@ -70,9 +71,13 @@ use std::time::Instant;
 pub use crate::diag::{Diagnostic, DiagnosticHandler, Severity, StderrHandler};
 pub use crate::error::{Error, Lnk};
 
+use oxld_coff::consts::Machine;
+
+use crate::arch::{Arch, X64};
 use crate::config::Config;
 use crate::diag::Diag;
 use crate::error::Result;
+use crate::ids::{IndexVec, SymId};
 use crate::resolve::Linker;
 
 /// Links like `link.exe <args>`: same options, inputs and outputs.
@@ -178,19 +183,34 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
         t.phase("icf");
     }
 
+    // From here on the work depends on the target machine: run the copy of
+    // the remaining phases compiled for it (see `arch`).
+    match lk.machine {
+        Machine::Amd64 => finish::<X64>(lk, &referenced, t),
+        m => crate::bail!(
+            "LINK",
+            Lnk::MachineConflict,
+            "machine type {} is not supported yet",
+            m.name()
+        ),
+    }
+}
+
+/// Layout, output and the PDB, for machine `A`.
+fn finish<A: Arch>(mut lk: Linker, referenced: &IndexVec<SymId, bool>, mut t: Timer) -> Result<()> {
     // The output name is needed before layout: the export table records it.
     let out = lk.config.out.clone().unwrap_or_else(|| default_output(&lk));
     lk.config.out = Some(out.clone());
     lk.build_resources(&out)?;
     lk.guard = guard::collect(&mut lk);
-    let mut layout = layout::layout(&mut lk, &referenced)?;
+    let mut layout = layout::layout::<A>(&mut lk, referenced)?;
     if let Some(mut g) = layout.guard.take() {
         let thunks = layout.delay_load_thunk_rvas();
         guard::finalize(&mut lk, &layout, &mut g, &thunks);
         layout.guard = Some(g);
     }
     t.phase("layout");
-    let relocs = writer::build_base_relocs(&lk, &layout)?;
+    let relocs = writer::build_base_relocs::<A>(&lk, &layout)?;
     layout.add_reloc_section(relocs)?;
     t.phase("base relocs");
 
@@ -207,7 +227,7 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
             "warning treated as error; no output file generated"
         );
     }
-    let guid = writer::write(&lk, &layout, &out, entry)?;
+    let guid = writer::write::<A>(&lk, &layout, &out, entry)?;
     if lk.forced {
         lk.config.diag.warn(
             &out.display().to_string(),
@@ -226,7 +246,7 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
     }
     t.phase("write");
     if let Some(guid) = guid {
-        pdb::write(&lk, &layout, guid)?;
+        pdb::write::<A>(&lk, &layout, guid)?;
         t.phase("pdb");
     }
     t.total();

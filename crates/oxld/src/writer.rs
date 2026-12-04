@@ -21,10 +21,11 @@ use std::path::Path;
 use oxld_coff::bytes::{put_u16, put_u32, put_u64};
 use oxld_coff::consts::{
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
-    PE32PLUS_MAGIC, Subsystem, amd64, base_reloc, dir, dll_chars, file_chars,
+    PE32PLUS_MAGIC, Subsystem, base_reloc, dir, dll_chars, file_chars,
 };
 use rayon::prelude::*;
 
+use crate::arch::{Arch, RelocInput, fill_code};
 use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{ChunkId, FileId};
@@ -68,7 +69,13 @@ impl RelocCtx<'_> {
 
     /// Patches all relocations of one input section into `out` (the chunk's bytes).
     /// Also used for `.debug$S` sections, which have no chunk (`chunk_rva` 0).
-    pub fn apply(&self, file: FileId, index: u32, chunk_rva: u32, out: &mut [u8]) -> Result<()> {
+    pub fn apply<A: Arch>(
+        &self,
+        file: FileId,
+        index: u32,
+        chunk_rva: u32,
+        out: &mut [u8],
+    ) -> Result<()> {
         let f = &self.lk.files[file];
         let hdr = &f.obj.sections[index as usize];
         let corrupt = |e: oxld_coff::ParseError| {
@@ -79,7 +86,7 @@ impl RelocCtx<'_> {
             )
         };
         for r in f.obj.relocations(hdr).map_err(corrupt)? {
-            let Some(width) = reloc_width(r.kind) else {
+            let Some(width) = A::reloc_width(r.kind) else {
                 continue;
             };
             // checked: `r.offset` is file-derived and must lie inside the section.
@@ -123,147 +130,11 @@ impl RelocCtx<'_> {
                 target_section,
                 num_sections: self.layout.sections.len(),
             };
-            if let Err(e) = apply_amd64(&input, place) {
+            if let Err(e) = A::apply_reloc(&input, place) {
                 bail!(f.name, e.code(), "{e} in section {}", hdr.name);
             }
         }
         Ok(())
-    }
-}
-
-/// Everything needed to compute one relocation, independent of the linker state
-/// (so it can be unit-tested with plain numbers).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RelocInput {
-    /// Relocation type, see [`amd64`].
-    pub kind: u16,
-    /// `S`: VA of the target symbol.
-    pub s: u64,
-    /// `P`: VA of the place being patched.
-    pub p: u64,
-    /// `B`: the image base.
-    pub image_base: u64,
-    /// The target as resolved (to tell absolute from relocatable targets).
-    pub target: Addr,
-    /// `(1-based output section index, section RVA)` containing the target, if any.
-    pub target_section: Option<(u16, u32)>,
-    /// Number of output sections (for `SECTION` relocations to absolute symbols).
-    pub num_sections: usize,
-}
-
-/// Why a relocation could not be applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RelocError {
-    /// The relocation type is not implemented (or invalid for x64).
-    Unsupported(u16),
-    /// `REL32*` displacement does not fit in `i32` (target more than 2 GiB away).
-    Rel32OutOfRange(i128),
-    /// `ADDR32` value does not fit in `u32` (needs `/LARGEADDRESSAWARE:NO` + low base).
-    Addr32OutOfRange(u64),
-}
-
-impl RelocError {
-    /// link.exe error number for this failure.
-    pub fn code(self) -> Lnk {
-        match self {
-            Self::Unsupported(_) => Lnk::InvalidOrCorruptFile,
-            Self::Rel32OutOfRange(_) => Lnk::ImageTooLarge,
-            Self::Addr32OutOfRange(_) => Lnk::Addr32InvalidWithoutLargeAddressAwareNo,
-        }
-    }
-}
-
-impl core::fmt::Display for RelocError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Unsupported(k) => write!(f, "unsupported x64 relocation type {k:#x}"),
-            Self::Rel32OutOfRange(v) => write!(f, "relocation REL32 out of range ({v:#x})"),
-            Self::Addr32OutOfRange(v) => {
-                write!(
-                    f,
-                    "'ADDR32' relocation to {v:#x} invalid without /LARGEADDRESSAWARE:NO"
-                )
-            }
-        }
-    }
-}
-
-/// Applies one AMD64 relocation to `place`.
-///
-/// `place` must be exactly the relocation's width: 8 bytes for `ADDR64`, 2 for
-/// `SECTION`, 4 otherwise. Its current contents are the addend `A` (COFF uses
-/// implicit addends stored in the section data).
-///
-/// e.g. `call foo` at P = 0x140001000 (`E8` + 4 bytes, so the field is at
-/// 0x140001001) to foo at S = 0x140001100 with A = 0:
-/// `REL32 = S + A - (P_field + 4) = 0x140001100 - 0x140001005 = 0xFB`.
-pub(crate) fn apply_amd64(r: &RelocInput, place: &mut [u8]) -> Result<(), RelocError> {
-    let rd32 = |p: &[u8]| u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-    match r.kind {
-        amd64::ABSOLUTE => {}
-        // S + A (64-bit). Two's-complement add, so `wrapping_add`.
-        amd64::ADDR64 => {
-            let a = u64::from_le_bytes(place[..8].try_into().unwrap());
-            place.copy_from_slice(&r.s.wrapping_add(a).to_le_bytes());
-        }
-        // S + A (32-bit). Valid only if the VA fits in 32 bits.
-        amd64::ADDR32 => {
-            let v = r.s.wrapping_add(rd32(place) as u64);
-            let v = u32::try_from(v).map_err(|_| RelocError::Addr32OutOfRange(v))?;
-            place.copy_from_slice(&v.to_le_bytes());
-        }
-        // S + A - B (32-bit RVA). wrapping: RVA arithmetic is modulo 2^32 by
-        // definition; for absolute targets the result is meaningless but matches link.exe.
-        amd64::ADDR32NB => {
-            let rva = r.s.wrapping_sub(r.image_base) as u32;
-            place.copy_from_slice(&rva.wrapping_add(rd32(place)).to_le_bytes());
-        }
-        // S + A - (P + 4 + n), must fit in a signed 32-bit displacement.
-        amd64::REL32..=amd64::REL32_5 => {
-            // 0..=5: the match arm bounds `kind`, so `wrapping_sub` never wraps.
-            let n = r.kind.wrapping_sub(amd64::REL32) as i128;
-            let a = rd32(place) as i32 as i128;
-            // i128: no intermediate can overflow (u64 - u64 fits); then range-check.
-            let v = r.s as i128 - r.p as i128 - 4 - n + a;
-            let v = i32::try_from(v).map_err(|_| RelocError::Rel32OutOfRange(v))?;
-            place.copy_from_slice(&v.to_le_bytes());
-        }
-        // 1-based output section index of the target (debug info).
-        amd64::SECTION => {
-            let idx = match (r.target, r.target_section) {
-                (Addr::Rva(_), Some((i, _))) => i,
-                (Addr::Rva(_), None) => 0,
-                // link.exe/lld use "number of sections + 1" for absolute symbols.
-                // saturating: > 65534 sections cannot occur (spec limit 96).
-                _ => u16::try_from(r.num_sections)
-                    .unwrap_or(u16::MAX)
-                    .saturating_add(1),
-            };
-            place.copy_from_slice(&idx.to_le_bytes());
-        }
-        // Offset of the target from the start of its output section.
-        // e.g. thread-local variables are addressed as `TLS block + SECREL(var)`.
-        amd64::SECREL => {
-            let v = match (r.target, r.target_section) {
-                // `rva >= sec_rva` because the section contains the target: no wrap.
-                (Addr::Rva(rva), Some((_, sec_rva))) => rva.wrapping_sub(sec_rva),
-                (Addr::Abs(v), _) => v as u32, // truncation intended (32-bit field)
-                _ => 0,
-            };
-            place.copy_from_slice(&v.wrapping_add(rd32(place)).to_le_bytes());
-        }
-        k => return Err(RelocError::Unsupported(k)),
-    }
-    Ok(())
-}
-
-/// Width in bytes of the field a relocation patches (`None` = nothing to patch).
-pub(crate) fn reloc_width(kind: u16) -> Option<usize> {
-    match kind {
-        amd64::ABSOLUTE => None,
-        amd64::ADDR64 => Some(8),
-        amd64::SECTION => Some(2),
-        _ => Some(4),
     }
 }
 
@@ -287,7 +158,7 @@ pub(crate) fn reloc_width(kind: u16) -> Option<usize> {
 ///
 /// e.g. pointers at RVA 0x3010 and 0x3020 => one block
 /// `{ 0x3000, 12, [0xA010, 0xA020] }`.
-pub fn build_base_relocs(lk: &Linker, layout: &Layout) -> Result<Vec<u8>> {
+pub fn build_base_relocs<A: Arch>(lk: &Linker, layout: &Layout) -> Result<Vec<u8>> {
     if lk.config.fixed {
         return Ok(Vec::new());
     }
@@ -311,10 +182,8 @@ pub fn build_base_relocs(lk: &Linker, layout: &Layout) -> Result<Vec<u8>> {
                 )
             })?;
             for r in relocs {
-                let ty = match r.kind {
-                    amd64::ADDR64 => base_reloc::DIR64,
-                    amd64::ADDR32 => base_reloc::HIGHLOW,
-                    _ => continue,
+                let Some(ty) = A::base_reloc_type(r.kind) else {
+                    continue;
                 };
                 let target = match f.syms.get(r.symbol_index as usize).copied() {
                     Some(ObjSym::Local { section, value }) => {
@@ -404,7 +273,12 @@ fn dos_header() -> [u8; 0x80] {
 /// Writes the image to `path`.
 /// Writes the image. Returns the PDB GUID actually recorded in it (with
 /// `/Brepro` it is a hash of the image, known only after writing), if any.
-pub fn write(lk: &Linker, layout: &Layout, path: &Path, entry: Addr) -> Result<Option<[u8; 16]>> {
+pub fn write<A: Arch>(
+    lk: &Linker,
+    layout: &Layout,
+    path: &Path,
+    entry: Addr,
+) -> Result<Option<[u8; 16]>> {
     let open_err = |e: std::io::Error| {
         err!(
             "LINK",
@@ -425,7 +299,7 @@ pub fn write(lk: &Linker, layout: &Layout, path: &Path, entry: Addr) -> Result<O
     let mut map = unsafe { memmap2::MmapMut::map_mut(&file) }.map_err(open_err)?;
     let buf: &mut [u8] = &mut map;
 
-    let result = write_into(lk, layout, buf, entry);
+    let result = write_into::<A>(lk, layout, buf, entry);
     // No `flush()`: forcing the data to disk synchronously costs milliseconds
     // and is unnecessary. The OS writes the mapped pages back on its own, and
     // other processes see the data immediately through the page cache
@@ -438,17 +312,18 @@ pub fn write(lk: &Linker, layout: &Layout, path: &Path, entry: Addr) -> Result<O
     result
 }
 
-fn write_into(
+fn write_into<A: Arch>(
     lk: &Linker,
     layout: &Layout,
     buf: &mut [u8],
     entry: Addr,
 ) -> Result<Option<[u8; 16]>> {
     // --- Section contents (parallel) -----------------------------------------
-    // Code sections are padded with `int3` (0xCC) so stray jumps trap.
+    // Code sections are padded with a trapping instruction (x64: `int3`), so
+    // stray jumps into the gaps stop the program.
     for s in &layout.sections {
         if s.characteristics & IMAGE_SCN_CNT_CODE != 0 && s.raw_size > 0 {
-            buf[s.file_off as usize..][..s.raw_size as usize].fill(0xcc);
+            fill_code::<A>(&mut buf[s.file_off as usize..][..s.raw_size as usize]);
         }
         if let Some(data) = &s.synthetic_data {
             buf[s.file_off as usize..][..data.len()].copy_from_slice(data);
@@ -496,7 +371,7 @@ fn write_into(
                     if c.characteristics & IMAGE_SCN_CNT_CODE == 0 {
                         out[n..].fill(0); // initialized data without raw bytes = zeros
                     }
-                    ctx.apply(file, index, c.rva, out)
+                    ctx.apply::<A>(file, index, c.rva, out)
                 }
                 ChunkSource::ImportTables => {
                     layout.imports.write_idata(lk, out, c.rva);
@@ -504,7 +379,7 @@ fn write_into(
                 }
                 ChunkSource::Thunks => {
                     let slot = |i| layout.iat_slot_rva(i).unwrap_or(0);
-                    layout.imports.write_thunks(out, c.rva, slot);
+                    layout.imports.write_thunks::<A>(out, c.rva, slot);
                     Ok(())
                 }
                 ChunkSource::DelayRdata => {
@@ -578,10 +453,10 @@ fn write_into(
             }
         })?;
 
-    sort_exception_table(layout, buf);
+    sort_exception_table::<A>(layout, buf);
 
     // --- Headers ----------------------------------------------------------------
-    write_headers(lk, layout, buf, entry)?;
+    write_headers::<A>(lk, layout, buf, entry)?;
 
     // --- PDB signature ------------------------------------------------------------
     let guid = pdb_guid(lk, layout, buf);
@@ -653,18 +528,17 @@ pub(crate) fn pe_checksum(file: &[u8]) -> u32 {
 ///
 /// Same approach as lld's `sortExceptionTable` (lld/COFF/Writer.cpp).
 /// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-fn sort_exception_table(layout: &Layout, buf: &mut [u8]) {
+fn sort_exception_table<A: Arch>(layout: &Layout, buf: &mut [u8]) {
     let Some(s) = layout.sections.iter().find(|s| s.name == ".pdata") else {
         return;
     };
-    sort_pdata(&mut buf[s.file_off as usize..][..s.virtual_size as usize]);
+    A::sort_pdata(&mut buf[s.file_off as usize..][..s.virtual_size as usize]);
 }
 
-/// Sorts a `.pdata` byte array (12-byte `RUNTIME_FUNCTION` entries) by `BeginAddress`.
-pub(crate) fn sort_pdata(data: &mut [u8]) {
-    const ENTRY: usize = 12;
-    // Entries are 12 bytes; ignore a trailing partial entry (should not happen).
-    // Round down to whole entries; the result is <= data.len(), so it cannot overflow.
+/// Sorts a `.pdata` byte array (`ENTRY`-byte `RUNTIME_FUNCTION` entries whose
+/// first field is the `BeginAddress`) by `BeginAddress`.
+pub(crate) fn sort_pdata<const ENTRY: usize>(data: &mut [u8]) {
+    // Ignore a trailing partial entry (should not happen).
     let (entries, _) = data.as_chunks_mut::<ENTRY>();
     entries.par_sort_unstable_by_key(|e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
 }
@@ -687,7 +561,7 @@ fn rva_to_file_off(layout: &Layout, rva: u32) -> Option<usize> {
     })
 }
 
-fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Result<()> {
+fn write_headers<A: Arch>(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> Result<()> {
     let cfg = &lk.config;
     let nsec = layout.sections.len();
     if headers_size(nsec as u32) > layout.headers_size {
@@ -710,7 +584,7 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     }
     let timestamp = layout.timestamp;
     let coff = &mut buf[COFF_HDR_OFF..OPT_HDR_RANGE.start];
-    put_u16(coff, 0, lk.machine as u16); // Machine
+    put_u16(coff, 0, A::MACHINE as u16); // Machine
     put_u16(coff, 2, nsec as u16); // NumberOfSections (<= 96 by spec; checked above)
     put_u32(coff, 4, timestamp); // TimeDateStamp
     put_u32(coff, 8, 0); // PointerToSymbolTable (images have no COFF symbol table)
@@ -884,104 +758,6 @@ pub(crate) fn section_header(s: &crate::layout::OutputSection) -> [u8; 40] {
 mod tests {
     use super::*;
 
-    const BASE: u64 = 0x1_4000_0000;
-
-    fn input(kind: u16, s: u64, p: u64) -> RelocInput {
-        RelocInput {
-            kind,
-            s,
-            p,
-            image_base: BASE,
-            target: Addr::Rva(s.wrapping_sub(BASE) as u32),
-            target_section: Some((2, 0x2000)),
-            num_sections: 4,
-        }
-    }
-
-    fn apply(r: &RelocInput, init: &[u8]) -> Result<Vec<u8>, RelocError> {
-        let mut place = init.to_vec();
-        apply_amd64(r, &mut place).map(|()| place)
-    }
-
-    #[test]
-    fn addr64_adds_addend() {
-        let r = input(amd64::ADDR64, BASE + 0x2010, 0);
-        let out = apply(&r, &8u64.to_le_bytes()).unwrap();
-        assert_eq!(u64::from_le_bytes(out.try_into().unwrap()), BASE + 0x2018);
-    }
-
-    #[test]
-    fn addr32nb_is_rva() {
-        let r = input(amd64::ADDR32NB, BASE + 0x1234, 0);
-        let out = apply(&r, &4u32.to_le_bytes()).unwrap();
-        assert_eq!(u32::from_le_bytes(out.try_into().unwrap()), 0x1238);
-    }
-
-    #[test]
-    fn rel32_call() {
-        // call at 0x140001000: E8 <field at 0x140001001>; target 0x140001100.
-        let r = input(amd64::REL32, BASE + 0x1100, BASE + 0x1001);
-        let out = apply(&r, &[0; 4]).unwrap();
-        assert_eq!(i32::from_le_bytes(out.try_into().unwrap()), 0xfb);
-        // Backwards jump gives a negative displacement.
-        let r = input(amd64::REL32, BASE + 0x1000, BASE + 0x1101);
-        let out = apply(&r, &[0; 4]).unwrap();
-        assert_eq!(i32::from_le_bytes(out.try_into().unwrap()), -0x105);
-    }
-
-    #[test]
-    fn rel32_n_accounts_for_trailing_bytes() {
-        // e.g. `cmp dword ptr [rip+x], imm8`: 1 byte after the displacement => REL32_1.
-        let r = input(amd64::REL32_1, BASE + 0x2000, BASE + 0x1000);
-        let out = apply(&r, &[0; 4]).unwrap();
-        assert_eq!(
-            i32::from_le_bytes(out.try_into().unwrap()),
-            0x2000 - 0x1000 - 5
-        );
-    }
-
-    #[test]
-    fn rel32_out_of_range_is_error() {
-        let r = input(amd64::REL32, BASE + 0x1_0000_0000, BASE);
-        assert!(matches!(
-            apply(&r, &[0; 4]),
-            Err(RelocError::Rel32OutOfRange(_))
-        ));
-    }
-
-    #[test]
-    fn addr32_requires_low_address() {
-        let r = input(amd64::ADDR32, BASE, 0);
-        assert!(matches!(
-            apply(&r, &[0; 4]),
-            Err(RelocError::Addr32OutOfRange(_))
-        ));
-        let mut r = input(amd64::ADDR32, 0x40_1000, 0);
-        r.image_base = 0x40_0000;
-        assert_eq!(apply(&r, &[0; 4]).unwrap(), 0x40_1000u32.to_le_bytes());
-    }
-
-    #[test]
-    fn section_and_secrel() {
-        let r = input(amd64::SECTION, BASE + 0x2010, 0);
-        assert_eq!(apply(&r, &[0; 2]).unwrap(), 2u16.to_le_bytes());
-        let r = input(amd64::SECREL, BASE + 0x2010, 0);
-        assert_eq!(
-            apply(&r, &4u32.to_le_bytes()).unwrap(),
-            0x14u32.to_le_bytes()
-        );
-        // Absolute symbol => "number of sections + 1".
-        let mut r = input(amd64::SECTION, 0, 0);
-        r.target = Addr::Abs(0);
-        assert_eq!(apply(&r, &[0; 2]).unwrap(), 5u16.to_le_bytes());
-    }
-
-    #[test]
-    fn unsupported_kind() {
-        let r = input(0x99, 0, 0);
-        assert_eq!(apply(&r, &[0; 4]), Err(RelocError::Unsupported(0x99)));
-    }
-
     #[test]
     fn base_reloc_blocks() {
         use base_reloc::DIR64;
@@ -1011,7 +787,7 @@ mod tests {
             .into_iter()
             .flat_map(entry)
             .collect();
-        sort_pdata(&mut data);
+        sort_pdata::<12>(&mut data);
         let begins: Vec<u32> = data
             .as_chunks::<12>()
             .0

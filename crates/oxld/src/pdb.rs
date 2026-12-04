@@ -61,6 +61,7 @@ use oxld_coff::consts::IMAGE_SCN_CNT_CODE;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::arch::Arch;
 use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::{ChunkId, Idx};
@@ -1227,7 +1228,7 @@ impl ModuleBuilder<'_> {
 }
 
 /// Converts the `.debug$S` sections of object `fi` into its module stream.
-fn build_module(
+fn build_module<A: Arch>(
     ctx: &RelocCtx<'_>,
     fi: crate::ids::FileId,
     layout: &Layout,
@@ -1269,7 +1270,7 @@ fn build_module(
     let mut subsections: Vec<(u32, Vec<u8>)> = Vec::new();
     for &si in &debug {
         let mut data = f.sections[si].data.to_vec();
-        ctx.apply(fi, si as u32, 0, &mut data)?;
+        ctx.apply::<A>(fi, si as u32, 0, &mut data)?;
         if rd32(&data, 0) != Some(CV_SIGNATURE_C13) {
             continue; // old C7/C11 formats are not supported
         }
@@ -1719,7 +1720,7 @@ fn section_map(layout: &Layout) -> Vec<u8> {
 
 /// The DBI ("debug info") stream: modules, section contributions, section
 /// map, source files, and the indices of the other streams.
-fn dbi_stream(
+fn dbi_stream<A: Arch>(
     modules: &[Module],
     contribs: &[SectionContrib],
     layout: &Layout,
@@ -1813,7 +1814,7 @@ fn dbi_stream(
     v.u32(len32(dbg.len())?);
     v.u32(len32(ec.len())?);
     v.u16(0); // Flags
-    v.u16(0x8664); // Machine: x64
+    v.u16(A::MACHINE as u16); // Machine, e.g. 0x8664 = x64
     v.u32(0);
     for part in [mi, sc, smap, fi, ec, dbg] {
         v.extend(part);
@@ -1826,7 +1827,7 @@ fn dbi_stream(
 // ---------------------------------------------------------------------------
 
 /// Writes the PDB for a linked image whose debug directory records `guid`.
-pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
+pub fn write<A: Arch>(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
     let Some(dd) = layout.debug_dir.as_ref().and_then(|d| d.codeview.as_ref()) else {
         return Ok(());
     };
@@ -1850,7 +1851,7 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
         .into_par_iter()
         .map(|fi| {
             let map = types.map(fi);
-            build_module(&ctx, fi, layout, map, &types.ipi).unwrap_or_else(|e| {
+            build_module::<A>(&ctx, fi, layout, map, &types.ipi).unwrap_or_else(|e| {
                 // Bad debug info must not fail the link (link.exe: LNK4099-like warning).
                 lk.config.diag.warn(
                     &e.origin,
@@ -1935,7 +1936,7 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
     records.extend(global_records);
 
     let section_headers: Vec<u8> = layout.sections.iter().flat_map(section_header).collect();
-    let dbi = dbi_stream(&modules, &contribs, layout, dd.age)?;
+    let dbi = dbi_stream::<A>(&modules, &contribs, layout, dd.age)?;
     let info = info_stream(
         layout.timestamp,
         dd.age,
