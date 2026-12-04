@@ -45,18 +45,27 @@ pub enum ImportKind {
 }
 
 /// How the name in the DLL export table is derived from the symbol name.
+/// The value is bits 2..5 of the import object's `Type` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
 pub enum ImportNameType {
     /// Import by ordinal number (`OrdinalOrHint`), not by name.
-    Ordinal,
+    Ordinal = 0,
     /// The export name equals the symbol name.
-    Name,
+    Name = 1,
     /// Strip a leading `?`, `@` or `_`. e.g. `_foo` => `foo`.
-    NoPrefix,
+    NoPrefix = 2,
     /// Strip the prefix and truncate at the first `@`. e.g. `_foo@12` => `foo` (x86 stdcall).
-    Undecorate,
+    Undecorate = 3,
     /// The export name is given explicitly as a third string.
-    NameExportAs,
+    NameExportAs = 4,
+}
+
+impl ImportNameType {
+    #[inline(always)]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
 }
 
 /// A parsed short import object.

@@ -59,6 +59,7 @@ mod ids;
 mod imports;
 mod layout;
 mod lto;
+mod mangle;
 mod map;
 mod pdb;
 mod resolve;

@@ -1,0 +1,12 @@
+; Plain C names, matched to decorated symbols (cd_def => _cd_def,
+; sc_def => _sc_def@8, fc_def => @fc_def@4), a decorated name, a rename and
+; forwarders (whose import library symbols are decorated like the target).
+LIBRARY conv
+EXPORTS
+    cd_def
+    sc_def
+    fc_def
+    _sc_defdec@4
+    renamed = cd_alias
+    fwd = kernel32.GetTickCount
+    fwd2 = kernel32.Sleep

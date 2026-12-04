@@ -303,7 +303,8 @@ impl Linker {
                     progress = true;
                 }
             }
-            if !progress && self.queue.is_empty() {
+            // x86: `.def` line `add` names the symbol `_add@8`.
+            if !progress && self.queue.is_empty() && !self.alias_decorated_exports() {
                 return Ok(());
             }
         }

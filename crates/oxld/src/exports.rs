@@ -44,6 +44,7 @@ use oxld_coff::builder::{
 };
 use oxld_coff::bytes::{put_u16, put_u32};
 use oxld_coff::consts::Machine;
+use oxld_coff::import::ImportNameType;
 
 use crate::config::{Config, parse_int, parse_size_pair};
 use crate::diag::Diag;
@@ -51,6 +52,7 @@ use crate::error::Lnk;
 use crate::error::Result;
 use crate::ids::SymId;
 use crate::layout::{Addr, Layout};
+use crate::mangle;
 use crate::resolve::Linker;
 use crate::{bail, err};
 
@@ -119,6 +121,16 @@ impl ExportSpec {
             );
         }
         Ok(e)
+    }
+
+    /// x86: turns the plain C names of a `/EXPORT` option or `.def` line into
+    /// symbol names, e.g. `add` => `_add` (see [`crate::mangle`]). Names the
+    /// user wrote decorated (`_add@8`) and forwarder targets stay.
+    pub(crate) fn decorate_x86(&mut self) {
+        self.name = mangle::decorate(&self.name);
+        if self.forward_to.is_none() {
+            self.internal = mangle::decorate(&self.internal);
+        }
     }
 
     /// `name=target`: a target containing `.` is a forwarder (`DLL.func`).
@@ -419,14 +431,25 @@ pub struct Export {
     pub spec: ExportSpec,
     /// The internal symbol, or `SymId::NONE` for a forwarder.
     pub sym: SymId,
+    /// The symbol importers use, in the import library: `spec.name` except
+    /// on x86, e.g. `_add` or `_add@8` for the export `add` (see [`import_symbol`]).
+    pub import_symbol: String,
 }
 
 /// Deduplicates, sorts by name and assigns ordinals.
 ///
 /// Ordinals: explicit ones are kept; the others get `max + 1`, `max + 2`, ...
-/// in name order (lld's rule; link.exe also fills from 1 upward).
+/// in the order of the import library symbols (lld's rule; link.exe also
+/// fills from 1 upward). That is the name order, except on x86 where e.g.
+/// `@f@4` (fastcall) sorts before `_g` (cdecl).
+///
+/// `symbol_of`: the symbol an export resolved to (e.g. `_add@8` for a `.def`
+/// line `add`), or the forwarder target's (`_Sleep@4` for `KERNEL32.Sleep`),
+/// if known; used on x86 for the import library symbol.
 pub(crate) fn finalize(
     requests: Vec<(ExportSpec, ExportSource, SymId)>,
+    machine: Machine,
+    symbol_of: impl Fn(&ExportSpec, SymId) -> Option<String>,
     diag: &Diag,
 ) -> Result<Vec<Export>> {
     let mut out: Vec<(Export, ExportSource)> = Vec::with_capacity(requests.len());
@@ -435,7 +458,14 @@ pub(crate) fn finalize(
         match index.get(&spec.name) {
             None => {
                 index.insert(spec.name.clone(), out.len());
-                out.push((Export { spec, sym }, src));
+                out.push((
+                    Export {
+                        spec,
+                        sym,
+                        import_symbol: String::new(),
+                    },
+                    src,
+                ));
             }
             Some(&i) => {
                 let (existing, existing_src) = &mut out[i];
@@ -443,7 +473,11 @@ pub(crate) fn finalize(
                     continue;
                 }
                 if src > *existing_src {
-                    *existing = Export { spec, sym };
+                    *existing = Export {
+                        spec,
+                        sym,
+                        import_symbol: String::new(),
+                    };
                     *existing_src = src;
                 } else if src == *existing_src {
                     diag.warn(
@@ -459,8 +493,13 @@ pub(crate) fn finalize(
         }
     }
     let mut exports: Vec<Export> = out.into_iter().map(|(e, _)| e).collect();
-    // Byte-wise order = the `strcmp` order the loader's binary search expects.
-    exports.sort_by(|a, b| a.spec.name.as_bytes().cmp(b.spec.name.as_bytes()));
+    for e in &mut exports {
+        e.import_symbol = import_symbol(machine, &e.spec, symbol_of(&e.spec, e.sym));
+        if machine == Machine::I386 {
+            // e.g. `_add` => `add`: the name `GetProcAddress` looks up.
+            e.spec.name = mangle::undecorate(&e.spec.name).to_string();
+        }
+    }
 
     let mut used = rustc_hash::FxHashSet::default();
     for e in exports.iter().filter(|e| e.spec.ordinal != 0) {
@@ -480,6 +519,7 @@ pub(crate) fn finalize(
         .map(|e| e.spec.ordinal as u32)
         .max()
         .unwrap_or(0);
+    exports.sort_by(|a, b| a.import_symbol.cmp(&b.import_symbol));
     for e in exports.iter_mut().filter(|e| e.spec.ordinal == 0) {
         max = max.saturating_add(1); // `max` <= 65536 here, cannot saturate
         e.spec.ordinal = u16::try_from(max).map_err(|_| {
@@ -490,7 +530,28 @@ pub(crate) fn finalize(
             )
         })?;
     }
+    // Byte-wise order = the `strcmp` order the loader's binary search expects.
+    exports.sort_by(|a, b| a.spec.name.as_bytes().cmp(b.spec.name.as_bytes()));
     Ok(exports)
+}
+
+/// The import library symbol of an export (x86: decorated like the symbol
+/// it resolved to; see [`mangle::replace`]).
+///
+/// e.g. `.def` line `plus = add` with `add` defined as `_add@8` => `_plus@8`;
+/// a forwarder `fwd = KERNEL32.Sleep` with `_Sleep@4` in kernel32.lib =>
+/// `_fwd@4` (link.exe looks the target up the same way).
+fn import_symbol(machine: Machine, spec: &ExportSpec, resolved: Option<String>) -> String {
+    if machine != Machine::I386 {
+        return spec.name.clone();
+    }
+    let from = match &spec.forward_to {
+        Some(f) => mangle::decorate(f.rsplit_once('.').map_or(f.as_str(), |(_, func)| func)),
+        None => spec.internal.clone(),
+    };
+    resolved
+        .and_then(|sym| mangle::replace(&sym, &from, &spec.name))
+        .unwrap_or_else(|| spec.name.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -659,23 +720,37 @@ pub fn import_library(machine: Machine, dll: &str, exports: &[Export]) -> Vec<u8
         (null_import_descriptor(machine), vec![null_desc.to_string()]),
         (null_thunk(machine, dll), vec![null_thunk_name]),
     ];
-    let mut hint = 0u16; // index into the name pointer table: the loader tries it first
+    // Hint = index into the name pointer table (the loader tries it first):
+    // counted in name order, while the members follow the symbol order
+    // (like link.exe; the two differ on x86, e.g. `@f@4` before `_g`).
+    let mut hint = 0u16;
+    let mut hinted: Vec<(&Export, u16)> = Vec::with_capacity(exports.len());
     for e in exports {
+        hinted.push((e, hint));
+        if !e.spec.noname {
+            hint = hint.wrapping_add(1); // <= 65535 named exports: no wrap
+        }
+    }
+    hinted.sort_by(|(a, _), (b, _)| a.import_symbol.cmp(&b.import_symbol));
+    for (e, hint) in hinted {
         let s = &e.spec;
         if !s.private {
             // Short import "Type" field: bits 0-1 = kind (0 code, 1 data),
-            // bits 2-4 = name type (0 = by ordinal, 1 = by the symbol name as is).
+            // bits 2-4 = name type: how the importer gets the export name
+            // from the symbol (e.g. x86 `_add` => `add`; see `mangle`).
             let kind = u16::from(s.data);
-            let (name_type, hint_or_ord) = if s.noname { (0, s.ordinal) } else { (1, hint) };
-            let obj = import_object(machine, &s.name, dll, hint_or_ord, kind | name_type << 2);
-            let mut syms = vec![format!("__imp_{}", s.name)];
+            let (name_type, hint_or_ord) = if s.noname {
+                (ImportNameType::Ordinal, s.ordinal)
+            } else {
+                (mangle::import_name_type(&e.import_symbol, &s.name), hint)
+            };
+            let typ = kind | name_type.as_u16() << 2;
+            let obj = import_object(machine, &e.import_symbol, dll, hint_or_ord, typ);
+            let mut syms = vec![format!("__imp_{}", e.import_symbol)];
             if !s.data {
-                syms.push(s.name.clone());
+                syms.push(e.import_symbol.clone());
             }
             objs.push((obj, syms));
-        }
-        if !s.noname {
-            hint = hint.wrapping_add(1); // <= 65535 named exports: no wrap
         }
     }
     let syms: Vec<Vec<&str>> = objs
@@ -798,6 +873,8 @@ mod tests {
                     s,
                 ),
             ],
+            Machine::Amd64,
+            |_, _| None,
             &Diag::default(),
         )
         .unwrap();
@@ -818,6 +895,8 @@ mod tests {
                     (spec("a", 3), ExportSource::CommandLine, s),
                     (spec("b", 3), ExportSource::CommandLine, s),
                 ],
+                Machine::Amd64,
+                |_, _| None,
                 &Diag::default()
             )
             .is_err(),
@@ -829,6 +908,8 @@ mod tests {
                     (spec("a", 65535), ExportSource::CommandLine, s),
                     (spec("b", 0), ExportSource::CommandLine, s),
                 ],
+                Machine::Amd64,
+                |_, _| None,
                 &Diag::default()
             )
             .is_err()
@@ -845,6 +926,7 @@ mod tests {
                 ..ExportSpec::with_target(n, n)
             },
             sym: SymId::NONE,
+            import_symbol: n.into(),
         };
         let lib = import_library(
             Machine::Amd64,

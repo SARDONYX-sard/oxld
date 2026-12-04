@@ -1169,7 +1169,20 @@ fn msvc_cpp_debug_crt() {
 /// library consumed by link.exe. All three programs must print the same.
 #[test]
 fn msvc_cpp_dll_exports() {
-    let Some(env) = msvc_env() else {
+    dll_exports_on(Target::X64);
+}
+
+/// x86: `.def` names (`def_only`) and `__declspec(dllexport)` directives
+/// (`/EXPORT:_add`) are decorated symbols, exported undecorated (`add`);
+/// the DLL entry is `__DllMainCRTStartup@12`.
+#[test]
+fn msvc_x86_cpp_dll_exports() {
+    dll_exports_on(Target::X86);
+}
+
+/// [`msvc_cpp_dll_exports`] for `target`.
+fn dll_exports_on(target: Target) {
+    let Some(env) = msvc_env_for(target) else {
         eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
         return;
     };
@@ -1240,6 +1253,72 @@ fn msvc_cpp_dll_exports() {
     for (variant, out) in &outputs[1..] {
         assert_eq!(out, &outputs[0].1, "{variant} differs from link.exe");
     }
+}
+
+/// x86 export names, ordinals and import library symbols (with their name
+/// types) for cdecl, stdcall, fastcall, `.def` renames and forwarders must
+/// equal link.exe's, as `dumpbin` shows them.
+#[test]
+fn msvc_x86_export_decoration_matches_link_exe() {
+    let Some(env) = msvc_env_for(Target::X86) else {
+        eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for f in ["dll_x86_conv.c", "dll_x86_conv.def"] {
+        std::fs::copy(fixtures.join(f), dir.path().join(f)).unwrap();
+    }
+    msvc(
+        env,
+        dir.path(),
+        "cl.exe",
+        &["/nologo", "/c", "/O1", "dll_x86_conv.c"],
+    );
+
+    let oxld = env!("CARGO_BIN_EXE_oxld");
+    let mut dumps = Vec::new();
+    for (variant, linker) in [("ms", "link.exe"), ("ox", oxld)] {
+        let sub = dir.path().join(variant);
+        std::fs::create_dir(&sub).unwrap();
+        for f in ["dll_x86_conv.obj", "dll_x86_conv.def"] {
+            std::fs::copy(dir.path().join(f), sub.join(f)).unwrap();
+        }
+        let args = [
+            "/nologo",
+            "/DLL",
+            "/DEF:dll_x86_conv.def",
+            "/OUT:conv.dll",
+            "dll_x86_conv.obj",
+        ];
+        msvc(env, &sub, linker, &args);
+        // `ordinal hint RVA name` rows, and the import objects' fields.
+        let dumpbin = |args: &[&str]| {
+            String::from_utf8_lossy(&msvc(env, &sub, "dumpbin.exe", args).stdout).into_owned()
+        };
+        let exports: Vec<String> = dumpbin(&["/nologo", "/exports", "conv.dll"])
+            .lines()
+            .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+            .filter(|l| !l.contains("time date stamp"))
+            .map(str::to_string)
+            .collect();
+        let imports: Vec<String> = dumpbin(&["/nologo", "/headers", "conv.lib"])
+            .lines()
+            .filter(|l| {
+                ["Symbol name", "Name type", "Type  "]
+                    .iter()
+                    .any(|k| l.contains(k))
+            })
+            .map(str::to_string)
+            .collect();
+        assert!(exports.iter().any(|l| l.contains(" sc_def")), "{exports:?}");
+        dumps.push((exports, imports));
+    }
+    assert_eq!(dumps[1].0, dumps[0].0, "export table differs from link.exe");
+    assert_eq!(
+        dumps[1].1, dumps[0].1,
+        "import library differs from link.exe"
+    );
 }
 
 /// Returns the resource section of a PE image with every data-entry RVA made
