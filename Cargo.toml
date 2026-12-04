@@ -5,7 +5,7 @@ keywords     = ["linker", "coff", "pe", "windows"]
 license      = "MIT OR Apache-2.0"
 readme       = "readme.md"
 repository   = "https://github.com/SARDONYX-sard/oxld"
-rust-version = "1.85"
+rust-version = "1.88" # = the highest MSRV among the dependencies below (libloading); let-chains also need 1.88
 version      = "0.1.0"
 
 [workspace]
@@ -13,13 +13,17 @@ members         = ["crates/oxld_coff", "crates/oxld"]
 default-members = ["crates/oxld"]
 resolver        = "3"
 
+# Each comment gives the dependency's own MSRV (its `rust-version`). Before
+# upgrading one, check the new release's MSRV: if it is above our
+# `rust-version`, either keep the old release or raise `rust-version` (and the
+# MSRV job in .github/workflows/ci.yml) together with it.
 [workspace.dependencies]
 oxld_coff = { path = "crates/oxld_coff" }
 
-hashbrown   = { version = "0.16", default-features = false, features = ["inline-more"] }
-libloading  = "0.9.1"
-memmap2     = "0.9"
-rayon       = "1.10"
-rustc-hash  = "2"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
-tempfile    = "3"
+hashbrown   = { version = "0.16", default-features = false, features = ["inline-more"] } # MSRV 1.65
+libloading  = "0.9.1" # MSRV 1.88 (0.8 supports 1.56)
+memmap2     = "0.9" # MSRV 1.65
+rayon       = "1.10" # MSRV 1.80
+rustc-hash  = "2" # MSRV 1.77
+xxhash-rust = { version = "0.8", features = ["xxh3"] } # MSRV not declared
+tempfile    = "3" # MSRV 1.63
