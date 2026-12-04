@@ -770,6 +770,63 @@ fn msvc_delay_load() {
     );
 }
 
+/// `/GUARD:CF` with `/DELAYLOAD`: a delay-loaded function called through a
+/// pointer is first its load thunk, which must be a valid target.
+#[test]
+fn msvc_guard_cf_delay_load() {
+    compare_with_link_exe(
+        &["cfg_delay.c"],
+        &["/O2", "/MD", "/guard:cf"],
+        &[
+            "/GUARD:CF",
+            "version.lib",
+            "user32.lib",
+            "delayimp.lib",
+            "/DELAYLOAD:version.dll",
+            "/DELAYLOAD:user32.dll",
+        ],
+    );
+}
+
+/// `/GUARD:CF`: valid indirect calls and `longjmp` work like with link.exe,
+/// a call into the middle of a function terminates the process.
+#[test]
+fn msvc_guard_cf() {
+    compare_with_link_exe(&["cfg.c"], &["/O2", "/MT", "/guard:cf"], &["/GUARD:CF"]);
+
+    let Some(env) = msvc_env() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(fixtures.join("cfg.c"), dir.path().join("cfg.c")).unwrap();
+    msvc(
+        env,
+        dir.path(),
+        "cl.exe",
+        &["/nologo", "/c", "/O2", "/MT", "/guard:cf", "cfg.c"],
+    );
+    let out = oxld()
+        .env_clear()
+        .envs(env)
+        .current_dir(dir.path())
+        .args(["/nologo", "/GUARD:CF", "cfg.obj"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exe = dir.path().join("cfg.exe");
+    let image = std::fs::read(&exe).unwrap();
+    // DllCharacteristics: IMAGE_DLLCHARACTERISTICS_GUARD_CF.
+    assert_ne!(opt_u16(&image, 70) & 0x4000, 0);
+    let bad = Command::new(&exe).arg("bad").output().unwrap();
+    // STATUS_STACK_BUFFER_OVERRUN (fast fail), as an i32 exit code.
+    assert_eq!(bad.status.code(), Some(0xC000_0409_u32 as i32));
+}
+
 /// `/DELAYLOAD` of a missing DLL: the helper's "module not found" exception
 /// unwinds through the tail merge (needs its `.pdata`/unwind info) and is
 /// caught by the program.

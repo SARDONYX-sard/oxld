@@ -83,6 +83,8 @@ pub enum ChunkSource {
     DelayData,
     DelayCode,
     DelayPdata,
+    /// A Control Flow Guard table (see [`crate::guard`]).
+    GuardTable(crate::guard::Table),
 }
 
 /// The unit of layout: a contiguous block placed in an output section.
@@ -145,6 +147,8 @@ pub struct Layout {
     /// Debug directory (PDB name and GUID) and its chunk, with `/DEBUG`.
     pub debug_dir: Option<crate::pdb::DebugDirectory>,
     pub debug_chunk: ChunkId,
+    /// `/GUARD:CF` tables.
+    pub guard: Option<crate::guard::GuardTables>,
     /// `TimeDateStamp` of the image: seconds since 1970, or 0 with `/Brepro`.
     pub timestamp: u32,
     /// Size of all headers, rounded to `FILE_ALIGN`.
@@ -557,6 +561,32 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         });
     }
 
+    let mut guard = lk.guard.take();
+    if let Some(g) = &mut guard {
+        for table in crate::guard::Table::ALL {
+            // Delay-load thunks join the function table after layout.
+            let extra = if table == crate::guard::Table::Fids && lk.config.guard.cf {
+                imports.delay.load_thunk_offsets().count()
+            } else {
+                0
+            };
+            let size = g.max_size(table, extra);
+            if size == 0 {
+                continue;
+            }
+            g.chunks[table as usize] = chunks.push(Chunk {
+                source: ChunkSource::GuardTable(table),
+                name: table.chunk_name(),
+                size,
+                align: 4,
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                rva: 0,
+                file_off: 0,
+            });
+        }
+        crate::guard::define_table_symbols(lk, g);
+    }
+
     // 2. Group chunks into output sections.
     let mut merges = lk.merges.clone();
     for (from, to) in [
@@ -675,6 +705,7 @@ pub fn layout(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Lay
         resources,
         debug_dir,
         debug_chunk,
+        guard,
         timestamp: if lk.config.brepro {
             0
         } else {
@@ -731,8 +762,23 @@ impl Layout {
                 Addr::Rva(self.chunks[self.thunks_chunk].rva.wrapping_add(off))
             }
             SymKind::ImageBase => Addr::Rva(0),
+            SymKind::LinkerChunk if !sym.chunk.is_none() => Addr::Rva(self.chunks[sym.chunk].rva),
             _ => Addr::Undefined,
         }
+    }
+
+    /// RVAs of the `/DELAYLOAD` load thunks.
+    pub fn delay_load_thunk_rvas(&self) -> Vec<u32> {
+        let Some(code) = self.delay_chunks[2].get() else {
+            return Vec::new();
+        };
+        let rva = self.chunks[code].rva;
+        // Chunk RVA + in-chunk offset: both < image size, no overflow.
+        self.imports
+            .delay
+            .load_thunk_offsets()
+            .map(|off| rva.wrapping_add(off))
+            .collect()
     }
 
     /// RVA of import `i`'s IAT slot (`__imp_X`): in the delay IAT for a

@@ -74,6 +74,8 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
   code and read-only data); both on by default without `/DEBUG`, like link.exe
 - PDB debug info: symbols, publics, line tables, TPI/IPI type merging
   (including `/Zi` type servers)
+- Control Flow Guard (`/GUARD:CF`): valid call target, address-taken IAT,
+  `longjmp` and EH continuation tables, including delay-load thunks
 
 #### Options
 
@@ -86,6 +88,7 @@ lld-link. MSVC `/GL` objects use a private format and are rejected (LNK1257).
 - Libraries and symbols: `/LIBPATH` `/DEFAULTLIB` `/NODEFAULTLIB` `/INCLUDE`
   `/ALTERNATENAME` `/MERGE` `/FORCE`
 - Optimization: `/OPT:REF` `/OPT:NOREF` `/OPT:ICF` `/OPT:NOICF`
+- Security: `/GUARD:{CF|NO|LONGJMP|NOLONGJMP|EHCONT|NOEHCONT}`
 - LTO: `/OPT:LLDLTO=N` `/MLLVM` `/LTOLIBRARY`
 - Debug info: `/DEBUG` `/PDB` `/PDBALTPATH`
 - Diagnostics: `/VERBOSE` `/TIME` `/WX[:NO|:nnnn,...]` `/IGNORE:nnnn,...`

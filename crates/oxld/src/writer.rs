@@ -563,6 +563,17 @@ fn write_into(
                     }
                     Ok(())
                 }
+                ChunkSource::GuardTable(table) => {
+                    // Sorted RVAs, 4 bytes each; the chunk may be longer
+                    // (sized before ICF folding), the rest stays 0.
+                    if let Some(g) = &layout.guard {
+                        let (slots, _) = out.as_chunks_mut::<4>();
+                        for (slot, rva) in slots.iter_mut().zip(&g.rvas[table as usize]) {
+                            *slot = rva.to_le_bytes();
+                        }
+                    }
+                    Ok(())
+                }
                 ChunkSource::Common(_) => Ok(()),
             }
         })?;
@@ -743,6 +754,9 @@ fn write_headers(lk: &Linker, layout: &Layout, buf: &mut [u8], entry: Addr) -> R
     }
     if cfg.nx_compat {
         dllc |= dll_chars::NX_COMPAT;
+    }
+    if cfg.guard.enabled() {
+        dllc |= dll_chars::GUARD_CF;
     }
     if cfg.ts_aware && !cfg.dll {
         dllc |= dll_chars::TERMINAL_SERVER_AWARE;

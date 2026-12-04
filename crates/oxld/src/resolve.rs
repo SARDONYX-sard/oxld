@@ -81,6 +81,9 @@ pub struct ObjFile {
     pub sections: Vec<InputSection>,
     /// Indexed by symbol table index.
     pub syms: Vec<ObjSym>,
+    /// Value of the `@feat.00` symbol (0 if absent): compiler feature bits.
+    /// e.g. `0x800` = compiled with `/guard:cf` (see [`crate::guard`]).
+    pub feat00: u32,
 }
 
 /// A function or variable imported from a DLL.
@@ -150,6 +153,8 @@ pub struct Linker {
     /// Set when `/FORCE` let the link go on past an error (duplicate or
     /// undefined symbol): the output then gets warning LNK4088.
     pub forced: bool,
+    /// `/GUARD:CF` tables, collected after `/OPT:REF`, taken by layout.
+    pub guard: Option<crate::guard::GuardTables>,
     /// LLVM bitcode inputs, compiled together by [`Linker::run_lto`].
     bitcode: IndexVec<BitcodeId, crate::lto::BitcodeModule>,
     /// `LTO.dll`, loaded when the first bitcode input shows up.
@@ -206,6 +211,7 @@ impl Linker {
             resource_table: None,
             icf_folds: Vec::new(),
             forced: false,
+            guard: None,
             bitcode: IndexVec::new(),
             lto: None,
         }
@@ -445,6 +451,7 @@ impl Linker {
             assoc,
             leader,
             directives,
+            feat00,
         } = p;
         self.check_machine(&name, obj.machine)?;
         let file_id = self.files.next_id();
@@ -592,6 +599,7 @@ impl Linker {
             obj,
             sections,
             syms: obj_syms,
+            feat00,
         });
 
         if let Some(d) = directives {
@@ -1256,6 +1264,7 @@ pub(crate) struct ParsedObject {
     leader: Vec<u32>,
     /// Parsed `.drectve` contents.
     directives: Option<Directives>,
+    feat00: u32,
 }
 
 /// Parses an object file: sections, symbols, COMDAT info and directives.
@@ -1354,6 +1363,7 @@ pub(crate) fn parse_object(name: String, data: &'static [u8], diag: &Diag) -> Re
     // costly part of a hash lookup) for the sequential merge.
     let mut obj_syms = vec![ObjSym::None; obj.num_symbols as usize];
     let mut externals = Vec::new();
+    let mut feat00 = 0;
     for s in &syms {
         match (s.storage_class, s.section_number) {
             (sym_class::EXTERNAL, _) | (sym_class::WEAK_EXTERNAL, _) => {
@@ -1381,6 +1391,9 @@ pub(crate) fn parse_object(name: String, data: &'static [u8], diag: &Diag) -> Re
                 };
             }
             (sym_class::STATIC, IMAGE_SYM_ABSOLUTE) => {
+                if s.name == "@feat.00" {
+                    feat00 = s.value;
+                }
                 obj_syms[s.index as usize] = ObjSym::Abs(s.value)
             }
             _ => {}
@@ -1396,6 +1409,7 @@ pub(crate) fn parse_object(name: String, data: &'static [u8], diag: &Diag) -> Re
         assoc,
         leader,
         directives,
+        feat00,
     })
 }
 

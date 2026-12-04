@@ -53,6 +53,9 @@ pub enum SymKind {
     Thunk(ImportId),
     /// `__ImageBase`: the address of the image's own DOS header (RVA 0).
     ImageBase,
+    /// Data the linker generates, at the start of chunk [`Symbol::chunk`].
+    /// e.g. `__guard_fids_table` with `/GUARD:CF`.
+    LinkerChunk,
     /// Defined in LLVM bitcode module `module`, which has no machine code yet.
     /// Only exists until LTO (see [`crate::lto`]) replaces it with the
     /// definition from the compiled object. `weak`: a C++ inline function or
@@ -67,7 +70,8 @@ pub struct Symbol {
     /// Fallback if the symbol stays undefined: set by weak externals and `/ALTERNATENAME`.
     /// e.g. `/ALTERNATENAME:__pfnDliNotifyHook2=__pfnDliNotifyHook2Default`.
     pub alias: Option<&'static str>,
-    /// For `Common`: the chunk allocated for it during layout; otherwise `NONE`.
+    /// For `Common` and `LinkerChunk`: the chunk allocated for it during
+    /// layout; otherwise `NONE`.
     pub chunk: ChunkId,
 }
 

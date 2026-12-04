@@ -431,6 +431,21 @@ pub struct Config {
     /// - Range: flag. Default off.
     pub cet_compat: bool,
 
+    /// `/GUARD:{CF|NO|LONGJMP|NOLONGJMP|EHCONT|NOEHCONT}[,...]`
+    ///
+    /// - Meaning: Control Flow Guard (CFG). Windows then checks every indirect
+    ///   call (e.g. through a function pointer or a C++ vtable) against a table
+    ///   of valid targets, so an attacker who overwrites a pointer cannot jump
+    ///   into the middle of a function.
+    /// - Action: builds the target tables (see [`crate::guard`]), points the
+    ///   `__guard_*` symbols of the load config structure at them, and sets
+    ///   `IMAGE_DLLCHARACTERISTICS_GUARD_CF`.
+    /// - Range: comma-separated list. `CF` also enables `LONGJMP` (the
+    ///   `setjmp` return addresses `longjmp` may jump to); `EHCONT` (valid
+    ///   C++ exception continuation addresses) is separate. Default `NO`.
+    /// - e.g. `cl /guard:cf app.c /link /GUARD:CF`.
+    pub guard: Guard,
+
     /// `/RELEASE`
     ///
     /// - Meaning: mark a release build.
@@ -505,6 +520,7 @@ impl Default for Config {
             os_version: (6, 0),
             dependent_load_flag: None,
             cet_compat: false,
+            guard: Guard::default(),
             release: false,
             function_pad_min: 0,
             diag: Diag::default(),
@@ -781,6 +797,7 @@ impl Config {
                     );
                 }
                 "cetcompat" => c.cet_compat = !value.is_some_and(|v| v.eq_ignore_ascii_case("no")),
+                "guard" => c.guard.parse(req()?)?,
                 "release" => c.release = true,
                 "functionpadmin" => {
                     c.function_pad_min = match value {
@@ -893,7 +910,6 @@ impl Config {
                 | "natvis"
                 | "map"
                 | "mapinfo"
-                | "guard"
                 | "profile"
                 | "nocoffgrpinfo"
                 | "emittoolversioninfo"
@@ -1017,6 +1033,47 @@ impl Directives {
             }
         }
         Ok(d)
+    }
+}
+
+/// Which Control Flow Guard tables to build (`/GUARD`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Guard {
+    /// `CF`: the table of valid indirect-call targets.
+    pub cf: bool,
+    /// `LONGJMP`: the table of valid `longjmp` targets (on with `CF`).
+    pub longjmp: bool,
+    /// `EHCONT`: the table of valid exception-handling continuations.
+    pub ehcont: bool,
+}
+
+impl Guard {
+    /// Whether any table is built (lld: `config->guardCF != GuardCFLevel::Off`).
+    pub fn enabled(self) -> bool {
+        self.cf || self.ehcont
+    }
+
+    /// Applies one `/GUARD:` value, e.g. `cf,nolongjmp`.
+    fn parse(&mut self, value: &str) -> Result<()> {
+        for v in value.split(',') {
+            match v.to_ascii_lowercase().as_str() {
+                "cf" => {
+                    self.cf = true;
+                    self.longjmp = true;
+                }
+                "no" => *self = Self::default(),
+                "longjmp" => self.longjmp = true,
+                "nolongjmp" => self.longjmp = false,
+                "ehcont" => self.ehcont = true,
+                "noehcont" | "ehcont:no" => self.ehcont = false,
+                _ => bail!(
+                    "LINK",
+                    Lnk::OptionSyntax,
+                    "syntax error in option 'GUARD:{value}'"
+                ),
+            }
+        }
+        Ok(())
     }
 }
 

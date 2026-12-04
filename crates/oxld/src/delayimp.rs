@@ -317,6 +317,14 @@ impl DelayTables {
         }
     }
 
+    /// Offsets of all load thunks within the code chunk.
+    pub fn load_thunk_offsets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.dlls.iter().flat_map(|d| {
+            // In-image offsets (see `write_rdata`).
+            (0..d.imports.len() as u32).map(|k| d.code_off.wrapping_add(k.wrapping_mul(THUNK_SLOT)))
+        })
+    }
+
     /// Fills the writable chunk: module handles 0, and each IAT slot the
     /// absolute address of its load thunk (code chunk at `code_rva`).
     pub fn write_data(&self, buf: &mut [u8], code_rva: u32, image_base: u64) {

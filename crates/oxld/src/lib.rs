@@ -46,6 +46,7 @@ mod diag;
 mod error;
 mod exports;
 mod gc;
+mod guard;
 mod icf;
 mod ids;
 mod imports;
@@ -177,7 +178,13 @@ fn run(args: Vec<String>, diag: Diag) -> Result<()> {
     let out = lk.config.out.clone().unwrap_or_else(|| default_output(&lk));
     lk.config.out = Some(out.clone());
     lk.build_resources(&out)?;
+    lk.guard = guard::collect(&mut lk);
     let mut layout = layout::layout(&mut lk, &referenced)?;
+    if let Some(mut g) = layout.guard.take() {
+        let thunks = layout.delay_load_thunk_rvas();
+        guard::finalize(&mut lk, &layout, &mut g, &thunks);
+        layout.guard = Some(g);
+    }
     t.phase("layout");
     let relocs = writer::build_base_relocs(&lk, &layout)?;
     layout.add_reloc_section(relocs)?;
