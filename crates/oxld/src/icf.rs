@@ -12,12 +12,12 @@
 //! symbol of the others at it, which typically shrinks code by 5-15%.
 //! Read-only data (string literals, constant tables) is folded the same way.
 //!
-//! Two sections are identical when they have the same name, flags, bytes and
-//! relocations, *and* every relocation points to the same symbol or to
-//! identical sections at the same offset, *and* their associated sections
-//! (`.pdata`/`.xdata` unwind info) are identical too. "Identical sections"
-//! is recursive (functions can call each other, or themselves), so it is
-//! found as a fixed point:
+//! Two sections are identical when they have the same name, flags (except
+//! the alignment), bytes and relocations, *and* every relocation points to
+//! the same symbol or to identical sections at the same offset, *and* their
+//! associated sections (`.pdata`/`.xdata` unwind info) are identical too.
+//! "Identical sections" is recursive (functions can call each other, or
+//! themselves), so it is found as a fixed point:
 //!
 //! 1. Group sections by everything except the relocation *targets'
 //!    identity* ("constant" part: name, flags, bytes, relocation types and
@@ -45,7 +45,9 @@
 
 use std::hash::{Hash, Hasher};
 
-use oxld_coff::consts::{IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_WRITE};
+use oxld_coff::consts::{
+    IMAGE_SCN_ALIGN_MASK, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_WRITE,
+};
 use rayon::prelude::*;
 use rustc_hash::FxHasher;
 
@@ -173,7 +175,8 @@ pub fn fold(lk: &mut Linker) -> Result<usize> {
         .map(|c| {
             let s = &lk_ro.files[c.file].sections[c.sec as usize];
             let mut h = FxHasher::default();
-            (s.name, s.characteristics, s.size, c.children.len()).hash(&mut h);
+            let flags = s.characteristics & !IMAGE_SCN_ALIGN_MASK;
+            (s.name, flags, s.size, c.children.len()).hash(&mut h);
             xxhash_rust::xxh3::xxh3_64(s.data).hash(&mut h);
             for &(off, kind, t) in &c.relocs {
                 (off, kind).hash(&mut h);
@@ -191,7 +194,10 @@ pub fn fold(lk: &mut Linker) -> Result<usize> {
             &lk_ro.files[b.file].sections[b.sec as usize],
         );
         sa.name == sb.name
-            && sa.characteristics == sb.characteristics
+            // Alignment may differ, like link.exe: the kept section gets the
+            // largest (e.g. a handler compiled `16 byte align` in one library
+            // and `1 byte align` in another).
+            && sa.characteristics & !IMAGE_SCN_ALIGN_MASK == sb.characteristics & !IMAGE_SCN_ALIGN_MASK
             && sa.size == sb.size
             && sa.data == sb.data
             && a.children.len() == b.children.len()
