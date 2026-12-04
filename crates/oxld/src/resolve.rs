@@ -20,7 +20,8 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::config::{Config, Directives, normalize_lib_name};
-use crate::error::{Error, Result, warn};
+use crate::diag::Diag;
+use crate::error::{Error, Result};
 use crate::exports::{Export, ExportSource, ExportSpec};
 use crate::ids::{
     ArchiveId, BitcodeId, ChunkId, FileId, Idx, ImportId, IndexVec, SectionNumber, SymId,
@@ -225,14 +226,18 @@ impl Linker {
             }
             Loaded::Object(p) => {
                 if self.config.verbose {
-                    eprintln!("    Loaded {}", p.name);
+                    self.config
+                        .diag
+                        .message(format_args!("    Loaded {}", p.name));
                 }
                 self.merge_object(*p)
             }
             Loaded::Import { display, imp } => self.merge_import(&display, imp),
             Loaded::Bitcode { display, data } => {
                 if self.config.verbose {
-                    eprintln!("    Loaded {display} (LLVM bitcode)");
+                    self.config
+                        .diag
+                        .message(format_args!("    Loaded {display} (LLVM bitcode)"));
                 }
                 self.merge_bitcode(display, data)
             }
@@ -282,9 +287,10 @@ impl Linker {
                 }
             }
             let archives = &self.archives;
+            let diag = &self.config.diag;
             let loaded: Vec<Result<Loaded>> = wave
                 .par_iter()
-                .map(|&(a, m)| load_member(&archives[a], m))
+                .map(|&(a, m)| load_member(&archives[a], m, diag))
                 .collect();
             for l in loaded {
                 self.merge_loaded(l?)?;
@@ -324,7 +330,7 @@ impl Linker {
                 let name = sym.name;
                 let e = err!(file_name, 2005, "{name} already defined in another object");
                 if self.config.force {
-                    warn(file_name, 4088, &e.message);
+                    self.config.diag.warn(file_name, 4088, &e.message);
                 } else {
                     self.errors.push(e);
                 }
@@ -647,7 +653,8 @@ impl Linker {
 
     /// Deduplicates and sorts the exports and assigns ordinals; call after [`Linker::resolve`].
     pub fn finalize_exports(&mut self) -> Result<()> {
-        self.exports = crate::exports::finalize(std::mem::take(&mut self.export_requests))?;
+        self.exports =
+            crate::exports::finalize(std::mem::take(&mut self.export_requests), &self.config.diag)?;
         Ok(())
     }
 
@@ -683,7 +690,11 @@ impl Linker {
             None => {
                 let l = crate::lto::LibLto::load(self.config.lto_library.as_deref())?;
                 if self.config.verbose {
-                    eprintln!("    Using {} ({})", l.path.display(), l.version());
+                    self.config.diag.message(format_args!(
+                        "    Using {} ({})",
+                        l.path.display(),
+                        l.version()
+                    ));
                 }
                 *self.lto.insert(l)
             }
@@ -715,7 +726,11 @@ impl Linker {
         let directives = if m.linker_opts.trim().is_empty() {
             None
         } else {
-            Some(Directives::parse(&m.name, &m.linker_opts)?)
+            Some(Directives::parse(
+                &m.name,
+                &m.linker_opts,
+                &self.config.diag,
+            )?)
         };
         let name = m.name.clone();
         self.bitcode.push(m);
@@ -778,17 +793,18 @@ impl Linker {
 
         let modules = std::mem::take(&mut self.bitcode).into_vec();
         if self.config.verbose {
-            eprintln!(
+            self.config.diag.message(format_args!(
                 "Starting LTO: {} bitcode module(s), {} preserved symbol(s)",
                 modules.len(),
                 preserve.len()
-            );
+            ));
         }
         let obj = lto.compile(
             modules,
             &preserve,
             self.config.lto_opt_level,
             &self.config.mllvm,
+            &self.config.diag,
         )?;
         if let Ok(dir) = std::env::var("OXLD_SAVE_LTO") {
             // Debugging aid: keep the generated object.
@@ -803,7 +819,7 @@ impl Linker {
                 sym.kind = SymKind::Undefined;
             }
         }
-        let parsed = parse_object("lto.tmp".to_string(), obj)?;
+        let parsed = parse_object("lto.tmp".to_string(), obj, &self.config.diag)?;
         self.merge_object(parsed)?;
         // The generated code may call functions no bitcode mentioned, e.g.
         // `memcpy` for a struct copy, or `__chkstk` for a large stack frame.
@@ -817,7 +833,7 @@ impl Linker {
             return Ok(());
         }
         for e in self.errors.drain(..) {
-            eprintln!("{e}");
+            self.config.diag.error(&e);
         }
         bail!("LINK", 1169, "one or more multiply defined symbols found")
     }
@@ -840,8 +856,11 @@ impl Linker {
         }
         // Open, map and parse every input in parallel, then merge in command-line order.
         let lib_dirs = &self.lib_dirs;
-        let loaded: Vec<Result<Loaded>> =
-            inputs.par_iter().map(|p| load_input(lib_dirs, p)).collect();
+        let diag = &self.config.diag;
+        let loaded: Vec<Result<Loaded>> = inputs
+            .par_iter()
+            .map(|p| load_input(lib_dirs, p, diag))
+            .collect();
         for l in loaded {
             self.merge_loaded(l?)?;
         }
@@ -875,7 +894,9 @@ impl Linker {
             } else if self.is_defined("WinMain") || self.is_defined("wWinMain") || self.config.dll {
                 Subsystem::WindowsGui
             } else if self.config.entry.is_some() {
-                warn("LINK", 4031, "no subsystem specified; CONSOLE assumed");
+                self.config
+                    .diag
+                    .warn("LINK", 4031, "no subsystem specified; CONSOLE assumed");
                 Subsystem::WindowsCui
             } else {
                 bail!("LINK", 1561, "entry point must be defined");
@@ -974,17 +995,20 @@ impl Linker {
                     }
                 }
                 let lib_dirs = &self.lib_dirs;
+                let diag = &self.config.diag;
                 let loaded: Vec<Result<Loaded>> = libs
                     .par_iter()
                     .map(|lib| match find_lib(lib_dirs, lib) {
-                        Some(path) => load_input(lib_dirs, &path),
+                        Some(path) => load_input(lib_dirs, &path, diag),
                         None => Err(err!("LINK", 1104, "cannot open file '{lib}'")),
                     })
                     .collect();
                 for l in loaded {
                     let l = l?;
                     if let (true, Loaded::Archive { path, .. }) = (self.config.verbose, &l) {
-                        eprintln!("Searching {}", path.display());
+                        self.config
+                            .diag
+                            .message(format_args!("Searching {}", path.display()));
                     }
                     self.merge_loaded(l)?;
                 }
@@ -1059,7 +1083,7 @@ enum Loaded {
 }
 
 /// Reads and parses one command-line input (no shared state: runs in parallel).
-fn load_input(lib_dirs: &[PathBuf], path: &Path) -> Result<Loaded> {
+fn load_input(lib_dirs: &[PathBuf], path: &Path, diag: &Diag) -> Result<Loaded> {
     let is_lib = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("lib"));
@@ -1090,12 +1114,12 @@ fn load_input(lib_dirs: &[PathBuf], path: &Path) -> Result<Loaded> {
             .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
         return Ok(Loaded::Resources { display, entries });
     }
-    load_object(display, data)
+    load_object(display, data, diag)
 }
 
 /// Classifies object-like data: LLVM bitcode, an MSVC `/GL` object
 /// (unsupported), or a regular COFF object (parsed here, in parallel).
-fn load_object(display: String, data: &'static [u8]) -> Result<Loaded> {
+fn load_object(display: String, data: &'static [u8], diag: &Diag) -> Result<Loaded> {
     if crate::lto::is_bitcode(data) {
         return Ok(Loaded::Bitcode { display, data });
     }
@@ -1107,11 +1131,11 @@ fn load_object(display: String, data: &'static [u8]) -> Result<Loaded> {
              recompile without /GL, or use clang-cl -flto for LTO"
         );
     }
-    Ok(Loaded::Object(Box::new(parse_object(display, data)?)))
+    Ok(Loaded::Object(Box::new(parse_object(display, data, diag)?)))
 }
 
 /// Parses one archive member (no shared state: runs in parallel).
-fn load_member(ar: &ArchiveFile, member_off: u32) -> Result<Loaded> {
+fn load_member(ar: &ArchiveFile, member_off: u32, diag: &Diag) -> Result<Loaded> {
     let member = ar
         .ar
         .member_at(member_off)
@@ -1123,7 +1147,7 @@ fn load_member(ar: &ArchiveFile, member_off: u32) -> Result<Loaded> {
             .map_err(|e| err!(display, 1107, "invalid or corrupt file: {e}"))?;
         Ok(Loaded::Import { display, imp })
     } else {
-        load_object(display, member.data)
+        load_object(display, member.data, diag)
     }
 }
 
@@ -1162,7 +1186,7 @@ pub(crate) struct ParsedObject {
 }
 
 /// Parses an object file: sections, symbols, COMDAT info and directives.
-pub(crate) fn parse_object(name: String, data: &'static [u8]) -> Result<ParsedObject> {
+pub(crate) fn parse_object(name: String, data: &'static [u8], diag: &Diag) -> Result<ParsedObject> {
     let obj =
         ObjectFile::parse(data).map_err(|e| err!(name, 1107, "invalid or corrupt file: {e}"))?;
     let corrupt = |e: oxld_coff::ParseError| err!(name, 1107, "invalid or corrupt file: {e}");
@@ -1234,7 +1258,11 @@ pub(crate) fn parse_object(name: String, data: &'static [u8]) -> Result<ParsedOb
     }
 
     let directives = match directives {
-        Some(d) => Some(Directives::parse(&name, &crate::cmdline::decode_text(d))?),
+        Some(d) => Some(Directives::parse(
+            &name,
+            &crate::cmdline::decode_text(d),
+            diag,
+        )?),
         None => None,
     };
     // Locals are file-private, so they are resolved here, in parallel. Externals

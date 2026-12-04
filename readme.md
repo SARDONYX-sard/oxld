@@ -136,6 +136,34 @@ oxld needs an `LTO.dll` from an LLVM at least as new as rustc's (see
 `LTO.dll` is not found automatically: point `OXLD_LTO_LIBRARY` at one, or add
 `-Clink-arg=/LTOLIBRARY:<path>` to `rustflags`.
 
+## Using oxld as a library
+
+The `oxld` crate links in-process with the same arguments as the executable.
+Nothing is printed: every error, warning and `/VERBOSE` / `/TIME` line goes to
+a `DiagnosticHandler` as a structured `Diagnostic` (severity, origin, LNK
+code, message), and any `Fn(&Diagnostic)` closure is one.
+
+```toml
+[dependencies]
+oxld = { git = "https://github.com/SARDONYX-sard/oxld" }
+```
+
+```rust
+use std::sync::Arc;
+
+let result = oxld::link(
+    &["/nologo", "/OUT:hello.exe", "hello.obj", "kernel32.lib"],
+    Arc::new(|d: &oxld::Diagnostic| eprintln!("{d}")),
+);
+if let Err(e) = result {
+    eprintln!("link failed: {e}"); // e.g. LINK : fatal error LNK1120: ...
+}
+```
+
+Limitations: input files stay memory-mapped (and so locked on Windows) until
+the process exits, and LLVM options for LTO are taken from the first link in
+the process that runs LTO.
+
 ## GitHub Action
 
 ```yaml

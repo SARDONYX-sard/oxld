@@ -18,6 +18,10 @@
 //! 3. The member is an import object -> `__imp_ExitProcess` becomes an `Import`.
 //!
 //! Anything still `Undefined` and referenced at the end is LNK2019/LNK2001.
+//!
+//! Leaking input data for the life of the process follows mold and lld.
+//! SPDX-License-Identifier: MIT (mold)
+//! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception (LLVM Project: lld)
 
 use hashbrown::HashTable;
 

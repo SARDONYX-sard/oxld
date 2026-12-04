@@ -34,6 +34,7 @@
 //!
 //! Design follows lld's `MarkLive.cpp`.
 //! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception (LLVM Project: lld/COFF/MarkLive.cpp)
+//! SPDX-License-Identifier: MIT (mold: elf/gc_sections.rs)
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -195,7 +196,9 @@ pub fn mark_live(lk: &mut Linker) -> Result<IndexVec<SymId, bool>> {
         }
     }
     if lk.config.verbose {
-        eprintln!("Discarded {discarded} unreferenced sections (/OPT:REF)");
+        lk.config.diag.message(format_args!(
+            "Discarded {discarded} unreferenced sections (/OPT:REF)"
+        ));
     }
 
     Ok(IndexVec::from_vec(

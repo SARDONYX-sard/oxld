@@ -1,0 +1,197 @@
+//! oxld: a link.exe-compatible PE/COFF linker, usable as a library.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//!
+//! // Same arguments as link.exe; diagnostics go to the handler, not stderr.
+//! let result = oxld::link(
+//!     &["/nologo", "/OUT:hello.exe", "hello.obj", "kernel32.lib"],
+//!     Arc::new(|d: &oxld::Diagnostic| eprintln!("{d}")),
+//! );
+//! if let Err(e) = result {
+//!     eprintln!("link failed: {e}");
+//! }
+//! ```
+//!
+//! # Pipeline
+//!
+//! ```text
+//! args ──► cmdline (rsp, LINK env) ──► Config
+//!      ──► resolve: load .obj / .lib, resolve symbols, pull archive members
+//!      ──► scan:    find referenced symbols, report undefined ones
+//!      ──► layout:  group sections, assign RVAs and file offsets
+//!      ──► write:   headers + section data + relocations + .reloc
+//! ```
+//!
+//! Usage is the same as link.exe, e.g.:
+//!
+//! ```text
+//! oxld /nologo /SUBSYSTEM:CONSOLE /OUT:hello.exe hello.obj kernel32.lib
+//! ```
+//!
+//! The library/executable split follows mold (`elf/lib.rs`, `cli/main.rs`).
+//! SPDX-License-Identifier: MIT (mold: elf/lib.rs, cli/main.rs)
+
+mod cmdline;
+mod config;
+mod delayimp;
+mod diag;
+mod error;
+mod exports;
+mod gc;
+mod icf;
+mod ids;
+mod imports;
+mod layout;
+mod lto;
+mod pdb;
+mod resolve;
+mod resources;
+mod symtab;
+mod typemerge;
+mod writer;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub use crate::diag::{Diagnostic, DiagnosticHandler, Severity, StderrHandler};
+pub use crate::error::Error;
+
+use crate::config::Config;
+use crate::diag::Diag;
+use crate::error::Result;
+use crate::resolve::Linker;
+
+/// Links like `link.exe <args>`: same options, inputs and outputs.
+///
+/// - `args`: the command line without the program name. `@file` response
+///   files and the `LINK` / `_LINK_` environment variables are expanded, and
+///   `LIB` is searched for libraries, exactly like the `oxld` executable does.
+/// - `handler`: receives every warning, error and `/VERBOSE` / `/TIME` line
+///   (see [`DiagnosticHandler`]); nothing is printed.
+///
+/// Returns the error that stopped the link. Errors reported before it (e.g.
+/// each of several duplicate symbols) went to `handler` first.
+///
+/// Note: input files stay memory-mapped until the process exits, and LLVM
+/// options for LTO are taken from the first link that runs LTO.
+pub fn link<S: AsRef<str>>(args: &[S], handler: Arc<dyn DiagnosticHandler>) -> Result<(), Error> {
+    let args = args.iter().map(|a| a.as_ref().to_string()).collect();
+    run(args, Diag::new(handler))
+}
+
+/// Reports phase timings for `/TIME`.
+struct Timer {
+    diag: Option<Diag>,
+    start: Instant,
+    last: Instant,
+}
+
+impl Timer {
+    fn new(diag: Option<Diag>) -> Self {
+        let now = Instant::now();
+        Self {
+            diag,
+            start: now,
+            last: now,
+        }
+    }
+
+    fn phase(&mut self, name: &str) {
+        if let Some(d) = &self.diag {
+            let now = Instant::now();
+            d.message(format_args!(
+                "oxld: {name:<12} {:>8.3} ms",
+                (now - self.last).as_secs_f64() * 1e3
+            ));
+            self.last = now;
+        }
+    }
+
+    fn total(&self) {
+        if let Some(d) = &self.diag {
+            d.message(format_args!(
+                "oxld: {:<12} {:>8.3} ms",
+                "total",
+                self.start.elapsed().as_secs_f64() * 1e3
+            ));
+        }
+    }
+}
+
+fn run(args: Vec<String>, diag: Diag) -> Result<()> {
+    let args = cmdline::expand_args(args)?;
+    let mut config = Config::parse(&args, diag)?;
+    exports::load_def_file(&mut config)?;
+    let mut t = Timer::new(config.time.then(|| config.diag.clone()));
+
+    let mut lk = Linker::new(config);
+    lk.define_linker_symbols();
+    lk.add_inputs()?;
+    t.phase("read inputs");
+    lk.infer_entry_and_subsystem()?;
+    lk.resolve()?;
+    lk.report_errors()?;
+    t.phase("resolve");
+    if lk.has_bitcode() {
+        lk.run_lto()?;
+        lk.report_errors()?;
+        t.phase("lto");
+    }
+    lk.finalize_exports()?;
+
+    // Reports undefined symbols over everything that was loaded (like link.exe,
+    // also from code that /OPT:REF removes below).
+    let mut referenced = layout::scan_references(&mut lk)?;
+    t.phase("scan");
+    if lk.config.gc_sections() {
+        referenced = gc::mark_live(&mut lk)?;
+        t.phase("gc");
+    }
+    if lk.config.icf() {
+        icf::fold(&mut lk)?;
+        t.phase("icf");
+    }
+
+    // The output name is needed before layout: the export table records it.
+    let out = lk.config.out.clone().unwrap_or_else(|| default_output(&lk));
+    lk.config.out = Some(out.clone());
+    lk.build_resources(&out)?;
+    let mut layout = layout::layout(&mut lk, &referenced)?;
+    t.phase("layout");
+    let relocs = writer::build_base_relocs(&lk, &layout)?;
+    layout.add_reloc_section(relocs)?;
+    t.phase("base relocs");
+
+    let entry = match lk.entry {
+        Some(id) => layout.global_addr(&lk, id),
+        None => layout::Addr::Undefined,
+    };
+    let guid = writer::write(&lk, &layout, &out, entry)?;
+    exports::write_import_library(&lk, &out)?;
+    t.phase("write");
+    if let Some(guid) = guid {
+        pdb::write(&lk, &layout, guid)?;
+        t.phase("pdb");
+    }
+    t.total();
+    // Skip running destructors for the (large) link state: the process is about
+    // to exit and the OS reclaims everything at once. Freeing hundreds of
+    // thousands of allocations one by one would only add time (mold does the same).
+    std::mem::forget(layout);
+    std::mem::forget(lk);
+    Ok(())
+}
+
+/// Default `/OUT`: first input's stem + `.exe` / `.dll`.
+/// e.g. `link foo.obj bar.obj` => `foo.exe`.
+fn default_output(lk: &Linker) -> PathBuf {
+    let first = lk
+        .config
+        .inputs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("a"));
+    first.with_extension(if lk.config.dll { "dll" } else { "exe" })
+}

@@ -39,10 +39,17 @@
 //! Design reference: LLVM lld's `lld/COFF/LTO.cpp` and `InputFiles.cpp`
 //! (BitcodeFile). SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! (No code was copied verbatim; this note records the design reference.)
+//!
+//! The libLTO C API is declared after LLVM's `llvm-c/lto.h`, and driving it
+//! (symbol attributes, the preserve set, PIC codegen) follows mold's Mach-O
+//! port, which also loads libLTO at run time.
+//! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception (LLVM Project: llvm/include/llvm-c/lto.h)
+//! SPDX-License-Identifier: MIT (mold: macho/lto.rs)
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
 
+use crate::diag::Diag;
 use crate::error::Result;
 use crate::{bail, err};
 
@@ -106,6 +113,33 @@ pub struct LibLto {
     codegen_add_must_preserve_symbol: unsafe extern "C" fn(LtoCodeGen, *const c_char),
     codegen_debug_options_array: unsafe extern "C" fn(LtoCodeGen, *const *const c_char, c_int),
     codegen_compile: unsafe extern "C" fn(LtoCodeGen, *mut usize) -> *const c_void,
+    codegen_set_diagnostic_handler:
+        unsafe extern "C" fn(LtoCodeGen, Option<DiagnosticCallback>, *mut c_void),
+}
+
+/// `lto_diagnostic_handler_t`: (severity, message, context).
+type DiagnosticCallback = unsafe extern "C" fn(c_int, *const c_char, *mut c_void);
+
+/// Forwards LLVM's warnings and notes during code generation to oxld's
+/// [`Diag`] instead of letting LLVM print them. Errors are not forwarded:
+/// libLTO keeps them for `lto_get_error_message`, which the failing call reports.
+///
+/// # Safety
+/// `ctx` must point to a live `Diag`; `msg` must be null or NUL-terminated.
+unsafe extern "C" fn forward_diagnostic(severity: c_int, msg: *const c_char, ctx: *mut c_void) {
+    // `lto_codegen_diagnostic_severity_t`: ERROR = 0, WARNING = 1, REMARK = 3, NOTE = 2.
+    const LTO_DS_ERROR: c_int = 0;
+    const LTO_DS_WARNING: c_int = 1;
+    if severity == LTO_DS_ERROR || ctx.is_null() {
+        return;
+    }
+    // SAFETY: guaranteed by the caller (`LibLto::compile` passes its `&Diag`).
+    let (diag, text) = unsafe { (&*ctx.cast::<Diag>(), c_str(msg)) };
+    if severity == LTO_DS_WARNING {
+        diag.warn_uncoded("LTO", text);
+    } else {
+        diag.message(format_args!("LTO: {text}"));
+    }
 }
 
 // SAFETY: plain function pointers into a library that is never unloaded.
@@ -276,6 +310,7 @@ impl LibLto {
             codegen_add_must_preserve_symbol: sym!("lto_codegen_add_must_preserve_symbol"),
             codegen_debug_options_array: sym!("lto_codegen_debug_options_array"),
             codegen_compile: sym!("lto_codegen_compile"),
+            codegen_set_diagnostic_handler: sym!("lto_codegen_set_diagnostic_handler"),
             path,
         })
     }
@@ -357,6 +392,7 @@ impl LibLto {
         preserve: &[&str],
         opt_level: u8,
         mllvm: &[String],
+        diag: &Diag,
     ) -> Result<&'static [u8]> {
         let fail = |what: &str| {
             err!(
@@ -373,6 +409,10 @@ impl LibLto {
             if cg.is_null() {
                 return Err(fail("creating the code generator"));
             }
+            // `diag` outlives the generator's use of it: the handler is only
+            // called during the calls below, all made before this function returns.
+            let ctx = std::ptr::from_ref(diag).cast_mut().cast::<c_void>();
+            (self.codegen_set_diagnostic_handler)(cg, Some(forward_diagnostic), ctx);
             // The global LLVM context of `lto_codegen_create` is the one
             // `lto_module_create_from_memory_with_path` uses, as the API requires.
             for m in modules {
@@ -417,6 +457,8 @@ impl LibLto {
             // generator itself is leaked (disposing would free LLVM's merged
             // module, which only costs time at exit).
             let bytes = std::slice::from_raw_parts(p.cast::<u8>(), len).to_vec();
+            // The generator is leaked: make sure it never calls back into `diag` later.
+            (self.codegen_set_diagnostic_handler)(cg, None, std::ptr::null_mut());
             Ok(Box::leak(bytes.into_boxed_slice()))
         }
     }

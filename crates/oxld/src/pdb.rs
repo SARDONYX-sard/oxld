@@ -61,7 +61,7 @@ use oxld_coff::consts::IMAGE_SCN_CNT_CODE;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::error::{Result, warn};
+use crate::error::Result;
 use crate::ids::{ChunkId, Idx};
 use crate::layout::{Addr, ChunkSource, Layout};
 use crate::resolve::Linker;
@@ -1770,7 +1770,7 @@ pub fn write(lk: &Linker, layout: &Layout, guid: [u8; 16]) -> Result<()> {
             let map = types.map(fi);
             build_module(&ctx, fi, layout, map, &types.ipi).unwrap_or_else(|e| {
                 // Bad debug info must not fail the link (link.exe: LNK4099-like warning).
-                warn(
+                lk.config.diag.warn(
                     &e.origin,
                     4099,
                     format_args!("debug info ignored: {}", e.message),

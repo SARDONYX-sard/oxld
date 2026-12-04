@@ -14,7 +14,8 @@ use std::path::PathBuf;
 
 use oxld_coff::consts::{Machine, Subsystem};
 
-use crate::error::{Result, warn};
+use crate::diag::Diag;
+use crate::error::Result;
 use crate::{bail, err};
 
 /// Every option oxld understands, after parsing.
@@ -393,6 +394,9 @@ pub struct Config {
     /// - Range: a path. Default: searched, see [`crate::lto::LibLto::load`].
     /// - e.g. `/LTOLIBRARY:C:\Program Files\LLVM\bin\LTO.dll`.
     pub lto_library: Option<PathBuf>,
+
+    /// Where warnings and messages go (see [`crate::DiagnosticHandler`]).
+    pub(crate) diag: Diag,
 }
 
 impl Default for Config {
@@ -445,6 +449,7 @@ impl Default for Config {
             lto_opt_level: 2,
             mllvm: Vec::new(),
             lto_library: None,
+            diag: Diag::default(),
         }
     }
 }
@@ -615,8 +620,11 @@ fn yes_no(v: Option<&str>) -> bool {
 
 impl Config {
     /// Parses the fully expanded command line (see [`crate::cmdline::expand_args`]).
-    pub fn parse(args: &[String]) -> Result<Self> {
-        let mut c = Self::default();
+    pub(crate) fn parse(args: &[String], diag: Diag) -> Result<Self> {
+        let mut c = Self {
+            diag,
+            ..Self::default()
+        };
         for arg in args {
             let Some((name, value)) = split_option(arg) else {
                 // link.exe treats a `.def` input like `/DEF:`.
@@ -763,7 +771,7 @@ impl Config {
                                         err!("LINK", 1117, "syntax error in option '/OPT:{o}'")
                                     })?;
                             }
-                            _ => warn(
+                            _ => c.diag.warn(
                                 "LINK",
                                 4044,
                                 format!("unrecognized option '/OPT:{o}'; ignored"),
@@ -771,7 +779,7 @@ impl Config {
                         }
                     }
                 }
-                _ => warn(
+                _ => c.diag.warn(
                     "LINK",
                     4044,
                     format!("unrecognized option '{arg}'; ignored"),
@@ -822,11 +830,11 @@ impl Directives {
     /// Parses the text of a `.drectve` section.
     ///
     /// e.g. `   /DEFAULTLIB:"LIBCMT" /DEFAULTLIB:"OLDNAMES" /FAILIFMISMATCH:"_MSC_VER=1900"`.
-    pub fn parse(origin: &str, text: &str) -> Result<Self> {
+    pub(crate) fn parse(origin: &str, text: &str, diag: &Diag) -> Result<Self> {
         let mut d = Self::default();
         for arg in crate::cmdline::tokenize(text) {
             let Some((name, value)) = split_option(&arg) else {
-                warn(
+                diag.warn(
                     origin,
                     4229,
                     format!("invalid directive '{arg}' encountered; ignored"),
@@ -847,7 +855,7 @@ impl Directives {
                 "section" | "guardsym" | "editandcontinue" | "throwingnew" | "disallowlib"
                 | "entry" | "subsystem" | "stack" | "heap" | "release" | "incremental" | "opt"
                 | "ignore" | "cetcompat" | "inferasanlibs" | "dependentloadflag" => {}
-                _ => warn(
+                _ => diag.warn(
                     origin,
                     4229,
                     format!("invalid directive '{arg}' encountered; ignored"),
@@ -879,7 +887,7 @@ mod tests {
     fn opt_ref_default_depends_on_debug() {
         let gc = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-            Config::parse(&args).unwrap().gc_sections()
+            Config::parse(&args, Diag::default()).unwrap().gc_sections()
         };
         assert!(gc(&["a.obj"]), "REF by default");
         assert!(!gc(&["a.obj", "/DEBUG"]), "NOREF with /DEBUG");
@@ -892,7 +900,7 @@ mod tests {
 
         let icf = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-            Config::parse(&args).unwrap().icf()
+            Config::parse(&args, Diag::default()).unwrap().icf()
         };
         assert!(icf(&["a.obj"]), "ICF by default");
         assert!(!icf(&["a.obj", "/DEBUG"]));
@@ -911,7 +919,7 @@ mod tests {
         .iter()
         .map(|a| a.to_string())
         .collect();
-        let c = Config::parse(&args).unwrap();
+        let c = Config::parse(&args, Diag::default()).unwrap();
         assert_eq!(c.delay_loads, ["user32.dll", "x.dll"]);
         assert_eq!(c.includes, ["__delayLoadHelper2"]);
     }
@@ -921,6 +929,7 @@ mod tests {
         let d = Directives::parse(
             "t.obj",
             r#"   /DEFAULTLIB:"LIBCMT" /FAILIFMISMATCH:"_MSC_VER=1900""#,
+            &Diag::default(),
         )
         .unwrap();
         assert_eq!(d.default_libs, ["LIBCMT"]);

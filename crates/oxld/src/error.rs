@@ -55,10 +55,3 @@ macro_rules! err {
 macro_rules! bail {
     ($($arg:tt)*) => { return Err($crate::err!($($arg)*)) };
 }
-
-/// Prints a warning in link.exe style.
-///
-/// e.g. `warn("LINK", 4044, "unrecognized option '/foo'; ignored")`.
-pub fn warn(origin: &str, code: u32, message: impl fmt::Display) {
-    eprintln!("{origin} : warning LNK{code}: {message}");
-}

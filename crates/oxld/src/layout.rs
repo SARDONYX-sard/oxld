@@ -26,6 +26,9 @@
 //! *RVA* (relative virtual address) = offset from where the image is loaded.
 //! *VA* = `ImageBase + RVA`. *Raw data* is what is stored in the file;
 //! `.bss`-like data has a virtual size but no raw data (the loader zero-fills it).
+//!
+//! Section grouping and ordering heuristics follow lld's `Writer.cpp`.
+//! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception (LLVM Project: lld/COFF/Writer.cpp)
 
 use oxld_coff::consts::{
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
@@ -254,9 +257,9 @@ pub fn scan_references(lk: &mut Linker) -> Result<IndexVec<SymId, bool>> {
                 )
             };
             if lk.config.force {
-                crate::error::warn(&e.origin, 4006, &e.message);
+                lk.config.diag.warn(&e.origin, 4006, &e.message);
             } else {
-                eprintln!("{e}");
+                lk.config.diag.error(&e);
             }
         }
         if !lk.config.force {

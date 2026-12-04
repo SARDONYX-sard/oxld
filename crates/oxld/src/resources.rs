@@ -278,7 +278,7 @@ pub fn manifest_xml(config: &Config, dependencies: &[String]) -> String {
 /// side-by-side file (`/MANIFESTFILE`, default `<output>.manifest`).
 pub fn manifest(config: &Config, dependencies: &[String], out: &Path) -> Result<Option<String>> {
     if !config.manifest_inputs.is_empty() && config.manifest != ManifestMode::No {
-        crate::error::warn(
+        config.diag.warn(
             "LINK",
             4044,
             "/MANIFESTINPUT is not supported yet (needs manifest merging); ignored",

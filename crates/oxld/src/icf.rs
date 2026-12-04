@@ -323,13 +323,13 @@ pub fn fold(lk: &mut Linker) -> Result<usize> {
     let n = folds.len();
     if lk.config.verbose {
         for &((f, s), (kf, ks)) in &folds {
-            eprintln!(
+            lk.config.diag.message(format_args!(
                 "oxld: ICF: {}({}) folded into {}({})",
                 lk.files[f].name,
                 lk.files[f].sections[s as usize].name,
                 lk.files[kf].name,
                 lk.files[kf].sections[ks as usize].name
-            );
+            ));
         }
     }
     lk.icf_folds = folds;

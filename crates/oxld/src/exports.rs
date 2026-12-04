@@ -43,7 +43,8 @@ use oxld_coff::bytes::{put_u16, put_u32};
 use oxld_coff::consts::Machine;
 
 use crate::config::{Config, parse_int, parse_size_pair};
-use crate::error::{Result, warn};
+use crate::diag::Diag;
+use crate::error::Result;
 use crate::ids::SymId;
 use crate::layout::{Addr, Layout};
 use crate::resolve::Linker;
@@ -233,7 +234,7 @@ const DEF_KEYWORDS: &[&str] = &[
 ];
 
 /// Parses a `.def` file. `origin` (the file name) is used in diagnostics.
-pub fn parse_def(origin: &str, text: &str) -> Result<DefFile> {
+pub(crate) fn parse_def(origin: &str, text: &str, diag: &Diag) -> Result<DefFile> {
     let toks = def_tokens(text);
     let mut def = DefFile::default();
     let mut i = 0usize;
@@ -294,7 +295,7 @@ pub fn parse_def(origin: &str, text: &str) -> Result<DefFile> {
                 }
             }
             "SECTIONS" | "SEGMENTS" => {
-                warn(
+                diag.warn(
                     origin,
                     4017,
                     format!("{kw} statement not supported; ignored"),
@@ -314,7 +315,7 @@ pub fn parse_def(origin: &str, text: &str) -> Result<DefFile> {
                             i += 2;
                         }
                         Some(Tok::EqEq) => {
-                            warn(
+                            diag.warn(
                                 origin,
                                 4017,
                                 format!("'==' (EXPORTAS) for '{name}' not supported; ignored"),
@@ -359,7 +360,7 @@ pub fn load_def_file(config: &mut Config) -> Result<()> {
     let origin = path.display().to_string();
     let bytes =
         std::fs::read(&path).map_err(|e| err!("LINK", 1104, "cannot open file '{origin}': {e}"))?;
-    let def = parse_def(&origin, &crate::cmdline::decode_text(&bytes))?;
+    let def = parse_def(&origin, &crate::cmdline::decode_text(&bytes), &config.diag)?;
     if def.is_dll == Some(true) {
         config.dll = true;
     }
@@ -405,7 +406,10 @@ pub struct Export {
 ///
 /// Ordinals: explicit ones are kept; the others get `max + 1`, `max + 2`, ...
 /// in name order (lld's rule; link.exe also fills from 1 upward).
-pub fn finalize(requests: Vec<(ExportSpec, ExportSource, SymId)>) -> Result<Vec<Export>> {
+pub(crate) fn finalize(
+    requests: Vec<(ExportSpec, ExportSource, SymId)>,
+    diag: &Diag,
+) -> Result<Vec<Export>> {
     let mut out: Vec<(Export, ExportSource)> = Vec::with_capacity(requests.len());
     let mut index: rustc_hash::FxHashMap<String, usize> = Default::default();
     for (spec, src, sym) in requests {
@@ -423,7 +427,7 @@ pub fn finalize(requests: Vec<(ExportSpec, ExportSource, SymId)>) -> Result<Vec<
                     *existing = Export { spec, sym };
                     *existing_src = src;
                 } else if src == *existing_src {
-                    warn(
+                    diag.warn(
                         "LINK",
                         4197,
                         format!(
@@ -720,6 +724,7 @@ mod tests {
         let def = parse_def(
             "t.def",
             "; comment\nLIBRARY math BASE=0x10000000\nSTACKSIZE 0x200000,0x2000\nEXPORTS\n  add\n  plus = add @5 NONAME\n  \"counter\" DATA PRIVATE\n  ?f@@YAXXZ\n",
+            &Diag::default(),
         )
         .unwrap();
         assert_eq!(def.is_dll, Some(true));
@@ -733,12 +738,12 @@ mod tests {
         assert!(def.exports[2].data && def.exports[2].private);
 
         // rustc's style: bare LIBRARY, one export per line.
-        let def = parse_def("r.def", "LIBRARY\nEXPORTS\n    rust_fn\n").unwrap();
+        let def = parse_def("r.def", "LIBRARY\nEXPORTS\n    rust_fn\n", &Diag::default()).unwrap();
         assert_eq!((def.is_dll, def.output_name), (Some(true), None));
         assert_eq!(def.exports.len(), 1);
 
-        assert!(parse_def("bad.def", "EXPORTS\n x @\n").is_err());
-        assert!(parse_def("bad.def", "BOGUS\n").is_err());
+        assert!(parse_def("bad.def", "EXPORTS\n x @\n", &Diag::default()).is_err());
+        assert!(parse_def("bad.def", "BOGUS\n", &Diag::default()).is_err());
     }
 
     #[test]
@@ -748,20 +753,23 @@ mod tests {
             ..ExportSpec::with_target(n, n)
         };
         let s = SymId::NONE;
-        let ex = finalize(vec![
-            (spec("b", 0), ExportSource::Directive, s),
-            (spec("a", 7), ExportSource::CommandLine, s),
-            (spec("c", 0), ExportSource::CommandLine, s),
-            // Same export from /DEF overrides the directive's attributes.
-            (
-                ExportSpec {
-                    data: true,
-                    ..spec("b", 0)
-                },
-                ExportSource::CommandLine,
-                s,
-            ),
-        ])
+        let ex = finalize(
+            vec![
+                (spec("b", 0), ExportSource::Directive, s),
+                (spec("a", 7), ExportSource::CommandLine, s),
+                (spec("c", 0), ExportSource::CommandLine, s),
+                // Same export from /DEF overrides the directive's attributes.
+                (
+                    ExportSpec {
+                        data: true,
+                        ..spec("b", 0)
+                    },
+                    ExportSource::CommandLine,
+                    s,
+                ),
+            ],
+            &Diag::default(),
+        )
         .unwrap();
         let got: Vec<_> = ex
             .iter()
@@ -775,18 +783,24 @@ mod tests {
         assert!(ex[1].spec.data, "higher-priority source wins");
 
         assert!(
-            finalize(vec![
-                (spec("a", 3), ExportSource::CommandLine, s),
-                (spec("b", 3), ExportSource::CommandLine, s),
-            ])
+            finalize(
+                vec![
+                    (spec("a", 3), ExportSource::CommandLine, s),
+                    (spec("b", 3), ExportSource::CommandLine, s),
+                ],
+                &Diag::default()
+            )
             .is_err(),
             "duplicate explicit ordinal"
         );
         assert!(
-            finalize(vec![
-                (spec("a", 65535), ExportSource::CommandLine, s),
-                (spec("b", 0), ExportSource::CommandLine, s),
-            ])
+            finalize(
+                vec![
+                    (spec("a", 65535), ExportSource::CommandLine, s),
+                    (spec("b", 0), ExportSource::CommandLine, s),
+                ],
+                &Diag::default()
+            )
             .is_err()
         );
     }

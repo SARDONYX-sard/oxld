@@ -1231,3 +1231,84 @@ fn msvc_gl_object_is_rejected() {
         "{stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Library API
+// ---------------------------------------------------------------------------
+
+/// Collects every diagnostic `oxld::link` reports.
+fn collecting_handler() -> (
+    std::sync::Arc<std::sync::Mutex<Vec<oxld::Diagnostic>>>,
+    std::sync::Arc<dyn oxld::DiagnosticHandler>,
+) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let handler = std::sync::Arc::new(move |d: &oxld::Diagnostic| {
+        sink.lock().unwrap().push(d.clone());
+    });
+    (seen, handler)
+}
+
+/// `oxld::link` links in-process; warnings and `/VERBOSE` lines go to the
+/// handler as structured diagnostics.
+#[test]
+fn library_links_and_reports_to_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xb8, 5, 0, 0, 0, 0xc3]); // mov eax, 5; ret
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    let obj = write(dir.path(), "lib.obj", &b.build());
+    let exe = dir.path().join("lib.exe");
+
+    let (seen, handler) = collecting_handler();
+    let args = [
+        "/ENTRY:start".to_string(),
+        "/SUBSYSTEM:CONSOLE".to_string(),
+        "/VERBOSE".to_string(),
+        "/BOGUS".to_string(),
+        format!("/OUT:{}", exe.display()),
+        obj.display().to_string(),
+    ];
+    oxld::link(&args, handler).unwrap();
+    assert_eq!(run(&exe).status.code(), Some(5));
+
+    let seen = seen.lock().unwrap();
+    let w = seen
+        .iter()
+        .find(|d| d.severity == oxld::Severity::Warning)
+        .expect("LNK4044 warning");
+    assert_eq!((w.code, w.origin.as_str()), (Some(4044), "LINK"));
+    assert!(
+        seen.iter()
+            .any(|d| d.severity == oxld::Severity::Message && d.message.contains("Loaded")),
+        "/VERBOSE lines are messages"
+    );
+}
+
+/// A failed link returns the final error; earlier ones went to the handler.
+#[test]
+fn library_returns_error_after_reporting_each_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = ObjectBuilder::new(Machine::Amd64);
+    let t = b.add_section(".text", TEXT, &[0xe8, 0, 0, 0, 0, 0xc3]);
+    b.add_symbol("start", 0, t as i32, sym_class::EXTERNAL);
+    let m = b.add_symbol("missing", 0, 0, sym_class::EXTERNAL);
+    b.add_reloc(t, 1, m, amd64::REL32);
+    let obj = write(dir.path(), "u.obj", &b.build());
+
+    let (seen, handler) = collecting_handler();
+    let args = [
+        "/ENTRY:start".to_string(),
+        "/SUBSYSTEM:CONSOLE".to_string(),
+        format!("/OUT:{}", dir.path().join("u.exe").display()),
+        obj.display().to_string(),
+    ];
+    let err = oxld::link(&args, handler).unwrap_err();
+    assert_eq!(err.code, 1120);
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|d| d.code == Some(2019) && d.message.contains("missing")),
+        "{seen:?}"
+    );
+}

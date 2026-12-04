@@ -783,7 +783,7 @@ pub(crate) fn merge(lk: &Linker) -> MergedTypes {
                             ),
                         )
                     };
-                    crate::error::warn(obj, code, msg);
+                    lk.config.diag.warn(obj, code, msg);
                 }
             }
         }
