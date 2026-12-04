@@ -112,12 +112,33 @@ See [the readme](../../readme.md#link-time-optimization).
 
 ## Accepted and ignored
 
-These are accepted without a warning but have no effect:
+These are accepted without a warning but have no effect. They are not
+warned about because MSBuild and CMake pass many of them by default: a
+`LNK4044` on every link would be noise, and fail builds with `/WX`.
 
-`/NOLOGO` `/DELAY` `/INCREMENTAL` `/ERRORREPORT` `/ALLOWISOLATION` `/TLBID`
-`/LTCG` `/DEBUGTYPE` `/NATVIS` `/PROFILE` `/NOCOFFGRPINFO`
-`/EMITTOOLVERSIONINFO` `/PDBCOMPRESS` `/SOURCELINK` `/INFERASANLIBS`
-`/THROWINGNEW` `/EDITANDCONTINUE` `/PDBSTRIPPED`
+"No effect" means oxld's output is already what the option asks for;
+"Not implemented" means the option's feature is missing.
+
+| Option                 | Kind            | Why                                                                                                                     |
+| ---------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `/NOLOGO`              | No effect       | oxld prints no banner.                                                                                                  |
+| `/ERRORREPORT`         | No effect       | How link.exe reports its own crashes to Microsoft.                                                                      |
+| `/PDBCOMPRESS`         | No effect       | Only NTFS-compresses the PDB file; its contents are the same.                                                           |
+| `/NOCOFFGRPINFO`       | No effect       | Suppresses debug information that oxld never writes.                                                                    |
+| `/EMITTOOLVERSIONINFO` | No effect       | Controls debug information that oxld never writes.                                                                      |
+| `/LTCG`                | No effect       | For MSVC `/GL` objects, which oxld rejects (LNK1257). LLVM bitcode is optimized at link time without it.                |
+| `/DEBUGTYPE`           | No effect       | oxld always writes CodeView debug information.                                                                          |
+| `/INCREMENTAL`         | No effect       | oxld always links from scratch: the output is that of `/INCREMENTAL:NO`.                                                |
+| `/INFERASANLIBS`       | No effect       | Compiler-emitted hint for AddressSanitizer libraries; not needed to link.                                               |
+| `/THROWINGNEW`         | No effect       | Compiler-emitted hint about `operator new`; not needed to link.                                                         |
+| `/DELAY`               | Not implemented | `NOBIND` is what oxld does anyway. `UNLOAD` is missing: no unload data is written, so `__FUnloadDelayLoadedDLL2` fails. |
+| `/ALLOWISOLATION`      | Not implemented | `/ALLOWISOLATION:NO` should set the "no isolation" DLL characteristic (the loader skips the manifest); it is not set.   |
+| `/NATVIS`              | Not implemented | `.natvis` debugger visualizers are not embedded in the PDB.                                                             |
+| `/SOURCELINK`          | Not implemented | Source Link information is not embedded in the PDB.                                                                     |
+| `/PDBSTRIPPED`         | Not implemented | No stripped (public) PDB is written.                                                                                    |
+| `/EDITANDCONTINUE`     | Not implemented | Edit and Continue needs incremental linking.                                                                            |
+| `/PROFILE`             | Not implemented | Settings for profiling tools are not applied.                                                                           |
+| `/TLBID`               | Not implemented | Type library resources are not embedded, so their ID is unused.                                                         |
 
 ## In objects (`.drectve`)
 
@@ -130,7 +151,22 @@ Compilers embed some options in objects, e.g. `cl /MT` adds
   on `_ITERATOR_DEBUG_LEVEL`.
 - `/GUARDSYM:symbol[,flags]`: Control Flow Guard flags for a symbol.
 
-These are accepted and ignored: `/SECTION` `/EDITANDCONTINUE`
-`/THROWINGNEW` `/DISALLOWLIB` `/ENTRY` `/SUBSYSTEM` `/STACK` `/HEAP`
-`/RELEASE` `/INCREMENTAL` `/OPT` `/IGNORE` `/CETCOMPAT` `/INFERASANLIBS`
-`/DEPENDENTLOADFLAG`. Others warn `LNK4229`.
+These are accepted and ignored; any other option warns `LNK4229`:
+
+| Option               | Kind            | Why                                                                                                                 |
+| -------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `/SECTION`           | Not implemented | Section attributes are not changed, e.g. `#pragma comment(linker, "/SECTION:.shared,RWS")` makes no shared section. |
+| `/ENTRY`             | Not implemented | link.exe takes the entry point from `.drectve` too; oxld only from the command line or by inference.                |
+| `/SUBSYSTEM`         | Not implemented | Likewise: only from the command line or by inference.                                                               |
+| `/STACK`             | Not implemented | Likewise: only from the command line.                                                                               |
+| `/HEAP`              | Not implemented | Likewise: only from the command line.                                                                               |
+| `/DISALLOWLIB`       | Not implemented | Should fail the link if the named library is used; the check is skipped (the output is the same).                   |
+| `/RELEASE`           | Not implemented | Only from the command line. Rarely found in objects.                                                                |
+| `/OPT`               | Not implemented | Only from the command line. Rarely found in objects.                                                                |
+| `/IGNORE`            | Not implemented | Only from the command line. Rarely found in objects.                                                                |
+| `/CETCOMPAT`         | Not implemented | Only from the command line. Rarely found in objects.                                                                |
+| `/DEPENDENTLOADFLAG` | Not implemented | Only from the command line. Rarely found in objects.                                                                |
+| `/INCREMENTAL`       | No effect       | As on the command line.                                                                                             |
+| `/EDITANDCONTINUE`   | No effect       | As on the command line (Edit and Continue is not supported).                                                        |
+| `/THROWINGNEW`       | No effect       | Compiler-emitted hint; not needed to link.                                                                          |
+| `/INFERASANLIBS`     | No effect       | Compiler-emitted hint; not needed to link.                                                                          |
