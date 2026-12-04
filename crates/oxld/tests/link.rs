@@ -1100,3 +1100,134 @@ fn msvc_resources_and_manifest() {
         ".rsrc differs from link.exe's"
     );
 }
+
+// ---------------------------------------------------------------------------
+// LTO (LLVM bitcode from clang-cl -flto)
+// ---------------------------------------------------------------------------
+
+/// Visual Studio's clang-cl, which comes with the `LTO.dll` oxld loads.
+fn clang_cl(env: &HashMap<String, String>) -> Option<PathBuf> {
+    let p = Path::new(env.get("VCINSTALLDIR")?).join(r"Tools\Llvm\x64\bin\clang-cl.exe");
+    p.is_file().then_some(p)
+}
+
+/// Builds `sources` twice and compares the programs' exit code and stdout:
+/// - reference: every source compiled by cl.exe and linked by link.exe;
+/// - oxld: `bitcode` sources compiled by `clang-cl -flto` (LLVM bitcode),
+///   the others by cl.exe, all linked by oxld (which runs LTO).
+fn compare_lto_with_link_exe(sources: &[&str], bitcode: &[&str], cflags: &[&str]) {
+    let Some(env) = msvc_env() else {
+        eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
+        return;
+    };
+    let Some(clang) = clang_cl(env) else {
+        eprintln!("skipped: Visual Studio's clang-cl not installed");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let objs: Vec<String> = sources
+        .iter()
+        .map(|s| {
+            std::fs::copy(fixtures.join(s), dir.path().join(s)).unwrap();
+            Path::new(s)
+                .with_extension("obj")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let objs: Vec<&str> = objs.iter().map(String::as_str).collect();
+    let compile = |tool: &str, extra: &[&str], srcs: &[&str]| {
+        let mut args = vec!["/nologo", "/c"];
+        args.extend(extra);
+        args.extend(cflags);
+        args.extend(srcs);
+        msvc(env, dir.path(), tool, &args);
+    };
+
+    compile("cl.exe", &[], sources);
+    let mut link_args = vec!["/nologo", "/OUT:ref.exe"];
+    link_args.extend(&objs);
+    msvc(env, dir.path(), "link.exe", &link_args);
+
+    compile(clang.to_str().unwrap(), &["-flto"], bitcode);
+    let out = oxld()
+        .env_clear()
+        .envs(env)
+        .current_dir(dir.path())
+        .args(["/nologo", "/OUT:ox.exe"])
+        .args(&objs)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "oxld failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let expected = run(&dir.path().join("ref.exe"));
+    let actual = run(&dir.path().join("ox.exe"));
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "exit code differs"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&actual.stdout),
+        String::from_utf8_lossy(&expected.stdout),
+        "stdout differs"
+    );
+}
+
+/// C++ with exceptions and iostream, all of it LLVM bitcode.
+#[test]
+fn lto_cpp_all_bitcode() {
+    compare_lto_with_link_exe(
+        &["cpp_main.cpp", "cpp_join.cpp"],
+        &["cpp_main.cpp", "cpp_join.cpp"],
+        &["/O2", "/EHsc", "/MT"],
+    );
+}
+
+/// Bitcode and a regular object define the same C++ inline functions and
+/// vftables (COMDATs): one copy wins, and the native object's references
+/// into the bitcode survive LTO.
+#[test]
+fn lto_cpp_mixed_with_native_object() {
+    compare_lto_with_link_exe(
+        &["cpp_main.cpp", "cpp_join.cpp"],
+        &["cpp_join.cpp"],
+        &["/O2", "/EHsc", "/MD"],
+    );
+}
+
+/// MSVC `/GL` objects are not LLVM bitcode: a clear error, not a crash.
+#[test]
+fn msvc_gl_object_is_rejected() {
+    let Some(env) = msvc_env() else {
+        eprintln!("skipped: MSVC (cl.exe/link.exe) not found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(fixtures.join("c_crt.c"), dir.path().join("c_crt.c")).unwrap();
+    msvc(
+        env,
+        dir.path(),
+        "cl.exe",
+        &["/nologo", "/c", "/GL", "/O2", "c_crt.c"],
+    );
+    let out = oxld()
+        .env_clear()
+        .envs(env)
+        .current_dir(dir.path())
+        .args(["/nologo", "c_crt.obj"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LNK1257") && stderr.contains("/GL"),
+        "{stderr}"
+    );
+}

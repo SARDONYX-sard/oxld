@@ -21,7 +21,7 @@
 
 use hashbrown::HashTable;
 
-use crate::ids::{ArchiveId, ChunkId, FileId, ImportId, IndexVec, SectionNumber, SymId};
+use crate::ids::{ArchiveId, BitcodeId, ChunkId, FileId, ImportId, IndexVec, SectionNumber, SymId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymKind {
@@ -49,6 +49,11 @@ pub enum SymKind {
     Thunk(ImportId),
     /// `__ImageBase`: the address of the image's own DOS header (RVA 0).
     ImageBase,
+    /// Defined in LLVM bitcode module `module`, which has no machine code yet.
+    /// Only exists until LTO (see [`crate::lto`]) replaces it with the
+    /// definition from the compiled object. `weak`: a C++ inline function or
+    /// template (any copy will do), which yields to other definitions.
+    Bitcode { module: BitcodeId, weak: bool },
 }
 
 #[derive(Debug, Clone)]

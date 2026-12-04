@@ -17,6 +17,7 @@ resolver        = "3"
 oxld_coff = { path = "crates/oxld_coff" }
 
 hashbrown   = { version = "0.16", default-features = false, features = ["inline-more"] }
+libloading  = "0.9.1"
 memmap2     = "0.9"
 rayon       = "1.10"
 rustc-hash  = "2"

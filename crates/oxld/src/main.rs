@@ -26,6 +26,7 @@ mod icf;
 mod ids;
 mod imports;
 mod layout;
+mod lto;
 mod pdb;
 mod resolve;
 mod resources;
@@ -107,14 +108,14 @@ fn run(args: Vec<String>) -> Result<()> {
     t.phase("read inputs");
     lk.infer_entry_and_subsystem()?;
     lk.resolve()?;
-    if !lk.errors.is_empty() {
-        for e in &lk.errors {
-            eprintln!("{e}");
-        }
-        crate::bail!("LINK", 1169, "one or more multiply defined symbols found");
+    lk.report_errors()?;
+    t.phase("resolve");
+    if lk.has_bitcode() {
+        lk.run_lto()?;
+        lk.report_errors()?;
+        t.phase("lto");
     }
     lk.finalize_exports()?;
-    t.phase("resolve");
 
     // Reports undefined symbols over everything that was loaded (like link.exe,
     // also from code that /OPT:REF removes below).

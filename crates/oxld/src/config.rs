@@ -371,6 +371,28 @@ pub struct Config {
     ///   iterates to a fixed point).
     /// - e.g. `Vec<u32>::len` and `Vec<i32>::len` share one function body.
     pub opt_icf: Option<bool>,
+
+    /// `/OPT:LLDLTO=N` (lld-link spelling, accepted for compatibility)
+    ///
+    /// - Meaning: optimization level of link-time code generation for LLVM
+    ///   bitcode inputs (see [`crate::lto`]).
+    /// - Range: 0..=3. Default 2 (like lld-link).
+    /// - e.g. `/OPT:LLDLTO=3`.
+    pub lto_opt_level: u8,
+
+    /// `/MLLVM:option` (lld-link spelling)
+    ///
+    /// - Meaning: an option for LLVM's code generator, used during LTO.
+    /// - e.g. `/MLLVM:-enable-machine-outliner`.
+    pub mllvm: Vec<String>,
+
+    /// `/LTOLIBRARY:path` (oxld extension; also the `OXLD_LTO_LIBRARY`
+    /// environment variable)
+    ///
+    /// - Meaning: which `LTO.dll` (LLVM's libLTO) compiles LLVM bitcode inputs.
+    /// - Range: a path. Default: searched, see [`crate::lto::LibLto::load`].
+    /// - e.g. `/LTOLIBRARY:C:\Program Files\LLVM\bin\LTO.dll`.
+    pub lto_library: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -420,6 +442,9 @@ impl Default for Config {
             pdb_alt_path: None,
             opt_ref: None,
             opt_icf: None,
+            lto_opt_level: 2,
+            mllvm: Vec::new(),
+            lto_library: None,
         }
     }
 }
@@ -612,6 +637,8 @@ impl Config {
             };
             match name.as_str() {
                 "out" => c.out = Some(PathBuf::from(req()?)),
+                "mllvm" => c.mllvm.push(req()?.to_string()),
+                "ltolibrary" => c.lto_library = Some(PathBuf::from(req()?)),
                 "entry" => c.entry = Some(req()?.to_string()),
                 "subsystem" => {
                     let (s, v) = parse_subsystem(req()?)?;
@@ -727,6 +754,15 @@ impl Config {
                             "icf" => c.opt_icf = Some(true),
                             "noicf" => c.opt_icf = Some(false),
                             "lbr" | "nolbr" => {}
+                            "lldlto" => {
+                                c.lto_opt_level = o
+                                    .split_once('=')
+                                    .and_then(|(_, n)| n.parse::<u8>().ok())
+                                    .filter(|&n| n <= 3)
+                                    .ok_or_else(|| {
+                                        err!("LINK", 1117, "syntax error in option '/OPT:{o}'")
+                                    })?;
+                            }
                             _ => warn(
                                 "LINK",
                                 4044,

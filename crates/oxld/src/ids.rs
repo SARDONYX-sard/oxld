@@ -74,6 +74,8 @@ define_id! {
     ArchiveId;
     /// Index into `Layout::chunks`.
     ChunkId;
+    /// Index into `Linker::bitcode` (LLVM bitcode inputs waiting for LTO).
+    BitcodeId;
 }
 
 /// A COFF *section number*: **1-based** index into an object's section table,
@@ -155,6 +157,15 @@ impl<I: Idx, T> IndexVec<I, T> {
     #[inline]
     pub fn len(&self) -> usize {
         self.raw.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        self.raw
     }
 
     #[inline]
