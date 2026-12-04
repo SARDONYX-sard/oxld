@@ -16,6 +16,7 @@ use crate::bail;
 use crate::error::Lnk;
 use crate::error::Result;
 use crate::exports::ExportTable;
+use crate::guard::{GuardTables, Table};
 use crate::ids::{ChunkId, IndexVec, SymId};
 use crate::imports::ImportTables;
 use crate::resolve::Linker;
@@ -26,30 +27,183 @@ use super::rules::{
 };
 use super::{Chunk, ChunkSource, FILE_ALIGN, Layout, OutputSection, SECTION_ALIGN};
 
+/// Characteristics of linker-made read-only data chunks.
+const RDATA: u32 = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+/// Characteristics of linker-made code chunks.
+const CODE: u32 = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
+
+/// Section merges that always apply (unless `/MERGE` already names the
+/// source): e.g. the import tables live in `.rdata`, like with link.exe.
+const DEFAULT_MERGES: [(&str, &str); 6] = [
+    (".idata", ".rdata"),
+    (".didat", ".rdata"),
+    (".edata", ".rdata"),
+    (".xdata", ".rdata"),
+    (".00cfg", ".rdata"),
+    (".bss", ".data"),
+];
+
+/// Lays out the image: every live piece of the output becomes a chunk, chunks
+/// are grouped into output sections, and each gets an RVA and a file offset.
 pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> Result<Layout> {
     let imports = ImportTables::build::<A>(lk, referenced)?;
     let mut chunks: IndexVec<ChunkId, Chunk> = IndexVec::new();
 
-    // 1. Collect chunks.
+    // 1. Collect chunks: input sections first, then the linker's own.
+    push_input_chunks(lk, referenced, &mut chunks);
+    let thunks_chunk = push_if(&mut chunks, imports.thunks_size > 0, || {
+        // `.text$zz`: after compiler-generated code.
+        new_chunk(
+            ChunkSource::Thunks,
+            ".text$zz",
+            imports.thunks_size,
+            16,
+            CODE,
+        )
+    });
+    let idata_chunk = push_if(&mut chunks, imports.size > 0, || {
+        new_chunk(ChunkSource::ImportTables, ".idata", imports.size, 8, RDATA)
+    });
+    let delay_chunks = push_delay_chunks(&imports, &mut chunks);
+
+    let dll_name = lk
+        .config
+        .out
+        .as_deref()
+        .map(crate::exports::dll_name)
+        .unwrap_or_default();
+    let exports = ExportTable::build(&lk.exports, &dll_name)?;
+    let edata_chunk = match &exports {
+        // `.edata` is merged into `.rdata`, like link.exe.
+        Some(t) => chunks.push(new_chunk(ChunkSource::Exports, ".edata", t.size, 4, RDATA)),
+        None => ChunkId::NONE,
+    };
+
+    let resources = lk.resource_table.take();
+    if let Some(t) = &resources {
+        check_no_object_resources(lk)?;
+        chunks.push(new_chunk(
+            ChunkSource::Resources,
+            ".rsrc",
+            t.size(),
+            8,
+            RDATA,
+        ));
+    }
+
+    let debug_dir = crate::pdb::DebugDirectory::for_link(lk);
+    let debug_chunk = match &debug_dir {
+        // `.rdata$zzzdbg`: after other read-only data, like link.exe.
+        Some(d) => chunks.push(new_chunk(
+            ChunkSource::DebugDirectory,
+            ".rdata$zzzdbg",
+            d.size(),
+            4,
+            RDATA,
+        )),
+        None => ChunkId::NONE,
+    };
+
+    let mut guard = lk.guard.take();
+    if let Some(g) = &mut guard {
+        push_guard_chunks(lk, &imports, g, &mut chunks);
+    }
+
+    // 2. Group chunks into output sections, in link.exe's order.
+    let mut sections = group_sections(&lk.merges, &chunks);
+
+    // 3. Assign addresses.
+    let extent = assign_addresses(&mut sections, &mut chunks, lk.config.function_pad_min)?;
+
+    let image_base = lk.config.image_base.unwrap_or(if lk.config.dll {
+        0x1_8000_0000
+    } else {
+        0x1_4000_0000
+    });
+    Ok(Layout {
+        chunks,
+        sections,
+        imports,
+        idata_chunk,
+        thunks_chunk,
+        delay_chunks,
+        exports,
+        edata_chunk,
+        resources,
+        debug_dir,
+        debug_chunk,
+        guard,
+        timestamp: if lk.config.brepro {
+            0
+        } else {
+            // Seconds since 1970 as u32 (overflows in 2106).
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as u32)
+        },
+        headers_size: extent.headers_size,
+        image_size: extent.image_size,
+        file_size: extent.file_size,
+        image_base,
+    })
+}
+
+/// A chunk not placed yet.
+fn new_chunk(
+    source: ChunkSource,
+    name: &'static str,
+    size: u32,
+    align: u32,
+    characteristics: u32,
+) -> Chunk {
+    Chunk {
+        source,
+        name,
+        size,
+        align,
+        characteristics,
+        rva: 0,
+        file_off: 0,
+    }
+}
+
+/// Pushes the chunk `make` returns if `cond` holds; else `ChunkId::NONE`.
+fn push_if(
+    chunks: &mut IndexVec<ChunkId, Chunk>,
+    cond: bool,
+    make: impl FnOnce() -> Chunk,
+) -> ChunkId {
+    if cond {
+        chunks.push(make())
+    } else {
+        ChunkId::NONE
+    }
+}
+
+/// Chunks of the input: every live section, and each referenced common
+/// symbol (a `.bss` variable that no object defines with storage).
+fn push_input_chunks(
+    lk: &mut Linker,
+    referenced: &IndexVec<SymId, bool>,
+    chunks: &mut IndexVec<ChunkId, Chunk>,
+) {
     for (fi, f) in lk.files.iter_enumerated_mut() {
         for (si, sec) in f.sections.iter_mut().enumerate() {
             if !sec.live {
                 continue;
             }
-            sec.chunk = chunks.next_id();
-            chunks.push(Chunk {
-                // Section counts come from a u32/u16 header field, so `as u32` is exact.
-                source: ChunkSource::Section {
-                    file: fi,
-                    index: si as u32,
-                },
-                name: sec.name,
-                size: sec.size,
-                align: sec.align,
-                characteristics: sec.characteristics,
-                rva: 0,
-                file_off: 0,
-            });
+            // Section counts come from a u32/u16 header field, so `as u32` is exact.
+            let source = ChunkSource::Section {
+                file: fi,
+                index: si as u32,
+            };
+            sec.chunk = chunks.push(new_chunk(
+                source,
+                sec.name,
+                sec.size,
+                sec.align,
+                sec.characteristics,
+            ));
         }
     }
     // Sections folded by /OPT:ICF share the chunk of the copy that was kept,
@@ -59,236 +213,162 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
         lk.files[f].sections[s as usize].chunk = chunk;
     }
     for id in lk.symtab.syms.indices() {
-        let sym = lk.symtab.get(id);
-        if let SymKind::Common { size, .. } = sym.kind {
-            if !referenced[id] {
-                continue;
-            }
-            // Common alignment: the size rounded up to a power of two, capped at 32
-            // (same heuristic as lld). `checked_next_power_of_two` returns `None`
-            // for sizes > 2^31; those are capped to 32 anyway.
-            let align = size.checked_next_power_of_two().unwrap_or(32).min(32);
-            lk.symtab.get_mut(id).chunk = chunks.next_id();
-            chunks.push(Chunk {
-                source: ChunkSource::Common(id),
-                name: ".bss",
-                size,
-                align,
-                characteristics: IMAGE_SCN_CNT_UNINITIALIZED_DATA
-                    | IMAGE_SCN_MEM_READ
-                    | IMAGE_SCN_MEM_WRITE,
-                rva: 0,
-                file_off: 0,
-            });
+        let SymKind::Common { size, .. } = lk.symtab.get(id).kind else {
+            continue;
+        };
+        if !referenced[id] {
+            continue;
         }
+        // Common alignment: the size rounded up to a power of two, capped at 32
+        // (same heuristic as lld). `checked_next_power_of_two` returns `None`
+        // for sizes > 2^31; those are capped to 32 anyway.
+        let align = size.checked_next_power_of_two().unwrap_or(32).min(32);
+        let bss = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+        lk.symtab.get_mut(id).chunk =
+            chunks.push(new_chunk(ChunkSource::Common(id), ".bss", size, align, bss));
     }
-    let mut thunks_chunk = ChunkId::NONE;
-    if imports.thunks_size > 0 {
-        thunks_chunk = chunks.push(Chunk {
-            source: ChunkSource::Thunks,
-            name: ".text$zz", // after compiler-generated code
-            size: imports.thunks_size,
-            align: 16,
-            characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
-            rva: 0,
-            file_off: 0,
-        });
-    }
-    let mut idata_chunk = ChunkId::NONE;
-    if imports.size > 0 {
-        idata_chunk = chunks.push(Chunk {
-            source: ChunkSource::ImportTables,
-            name: ".idata",
-            size: imports.size,
-            align: 8,
-            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
-            rva: 0,
-            file_off: 0,
-        });
-    }
+}
 
-    let mut delay_chunks = [ChunkId::NONE; 4];
-    if !imports.delay.is_empty() {
-        let d = &imports.delay;
-        let data = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
-        let code = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
-        // The IAT is written by the helper at run time: `.data`, not `.rdata`.
-        let parts = [
-            (
-                ChunkSource::DelayRdata,
-                ".rdata$didat",
-                d.rdata_size,
-                8,
-                data,
-            ),
-            (
-                ChunkSource::DelayData,
-                ".data$didat",
-                d.data_size,
-                8,
-                data | IMAGE_SCN_MEM_WRITE,
-            ),
-            (ChunkSource::DelayCode, ".text$zy", d.code_size, 16, code),
-            (
-                ChunkSource::DelayPdata,
-                ".pdata$didat",
-                d.pdata_size(),
-                4,
-                data,
-            ),
-        ];
-        for (slot, (source, name, size, align, characteristics)) in
-            delay_chunks.iter_mut().zip(parts)
-        {
-            *slot = chunks.push(Chunk {
-                source,
-                name,
-                size,
-                align,
-                characteristics,
-                rva: 0,
-                file_off: 0,
-            });
+/// `/DELAYLOAD` chunks, in the order of [`Layout::delay_chunks`]; all
+/// `ChunkId::NONE` without delay imports.
+fn push_delay_chunks(
+    imports: &ImportTables,
+    chunks: &mut IndexVec<ChunkId, Chunk>,
+) -> [ChunkId; 4] {
+    let d = &imports.delay;
+    if d.is_empty() {
+        return [ChunkId::NONE; 4];
+    }
+    // The IAT is written by the helper at run time: `.data`, not `.rdata`.
+    [
+        new_chunk(
+            ChunkSource::DelayRdata,
+            ".rdata$didat",
+            d.rdata_size,
+            8,
+            RDATA,
+        ),
+        new_chunk(
+            ChunkSource::DelayData,
+            ".data$didat",
+            d.data_size,
+            8,
+            RDATA | IMAGE_SCN_MEM_WRITE,
+        ),
+        new_chunk(ChunkSource::DelayCode, ".text$zy", d.code_size, 16, CODE),
+        new_chunk(
+            ChunkSource::DelayPdata,
+            ".pdata$didat",
+            d.pdata_size(),
+            4,
+            RDATA,
+        ),
+    ]
+    .map(|c| chunks.push(c))
+}
+
+/// A `.rsrc` from an object (made by cvtres.exe) cannot be combined with the
+/// resource tree the linker builds: there would be two root directories.
+fn check_no_object_resources(lk: &Linker) -> Result<()> {
+    if let Some(f) = lk.files.iter().find(|f| {
+        f.sections
+            .iter()
+            .any(|s| s.live && output_section_name(s.name, &[]) == ".rsrc")
+    }) {
+        bail!(
+            f.name,
+            Lnk::CoffConversionFailed,
+            "resources in an object file (.rsrc) cannot be combined with .res files or /MANIFEST:EMBED"
+        );
+    }
+    Ok(())
+}
+
+/// `/GUARD` table chunks (sized for the worst case; filled after layout),
+/// and the symbols that point at them.
+fn push_guard_chunks(
+    lk: &mut Linker,
+    imports: &ImportTables,
+    g: &mut GuardTables,
+    chunks: &mut IndexVec<ChunkId, Chunk>,
+) {
+    for table in Table::ALL {
+        // Delay-load thunks join the function table after layout.
+        let extra = if table == Table::Fids && lk.config.guard.cf {
+            imports.delay.load_thunk_offsets().count()
+        } else {
+            0
+        };
+        let size = g.max_size(table, extra);
+        if size == 0 {
+            continue;
         }
+        g.chunks[table as usize] = chunks.push(new_chunk(
+            ChunkSource::GuardTable(table),
+            table.chunk_name(),
+            size,
+            4,
+            RDATA,
+        ));
     }
+    crate::guard::define_table_symbols(lk, g);
+}
 
-    let dll_name = lk
-        .config
-        .out
-        .as_deref()
-        .map(crate::exports::dll_name)
-        .unwrap_or_default();
-    let exports = ExportTable::build(&lk.exports, &dll_name)?;
-    let mut edata_chunk = ChunkId::NONE;
-    if let Some(t) = &exports {
-        edata_chunk = chunks.push(Chunk {
-            source: ChunkSource::Exports,
-            name: ".edata", // merged into .rdata, like link.exe
-            size: t.size,
-            align: 4,
-            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
-            rva: 0,
-            file_off: 0,
-        });
-    }
-
-    let resources = lk.resource_table.take();
-    if let Some(t) = &resources {
-        // A `.rsrc` from an object (made by cvtres.exe) cannot be combined with
-        // the tree built here: there would be two root directories.
-        if let Some(f) = lk.files.iter().find(|f| {
-            f.sections
-                .iter()
-                .any(|s| s.live && output_section_name(s.name, &[]) == ".rsrc")
-        }) {
-            bail!(
-                f.name,
-                Lnk::CoffConversionFailed,
-                "resources in an object file (.rsrc) cannot be combined with .res files or /MANIFEST:EMBED"
-            );
-        }
-        chunks.push(Chunk {
-            source: ChunkSource::Resources,
-            name: ".rsrc",
-            size: t.size(),
-            align: 8,
-            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
-            rva: 0,
-            file_off: 0,
-        });
-    }
-
-    let debug_dir = crate::pdb::DebugDirectory::for_link(lk);
-    let mut debug_chunk = ChunkId::NONE;
-    if let Some(d) = &debug_dir {
-        debug_chunk = chunks.push(Chunk {
-            source: ChunkSource::DebugDirectory,
-            name: ".rdata$zzzdbg", // after other read-only data, like link.exe
-            size: d.size(),
-            align: 4,
-            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
-            rva: 0,
-            file_off: 0,
-        });
-    }
-
-    let mut guard = lk.guard.take();
-    if let Some(g) = &mut guard {
-        for table in crate::guard::Table::ALL {
-            // Delay-load thunks join the function table after layout.
-            let extra = if table == crate::guard::Table::Fids && lk.config.guard.cf {
-                imports.delay.load_thunk_offsets().count()
-            } else {
-                0
-            };
-            let size = g.max_size(table, extra);
-            if size == 0 {
-                continue;
-            }
-            g.chunks[table as usize] = chunks.push(Chunk {
-                source: ChunkSource::GuardTable(table),
-                name: table.chunk_name(),
-                size,
-                align: 4,
-                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
-                rva: 0,
-                file_off: 0,
-            });
-        }
-        crate::guard::define_table_symbols(lk, g);
-    }
-
-    // 2. Group chunks into output sections.
-    let mut merges = lk.merges.clone();
-    for (from, to) in [
-        (".idata", ".rdata"),
-        (".didat", ".rdata"),
-        (".edata", ".rdata"),
-        (".xdata", ".rdata"),
-        (".00cfg", ".rdata"),
-        (".bss", ".data"),
-    ] {
+/// Groups chunks into output sections by name (after `/MERGE` and the
+/// default merges), sorts the chunks of each section, and orders the
+/// sections like link.exe. Empty sections are dropped.
+fn group_sections(
+    user_merges: &[(String, String)],
+    chunks: &IndexVec<ChunkId, Chunk>,
+) -> Vec<OutputSection> {
+    let mut merges = user_merges.to_vec();
+    for (from, to) in DEFAULT_MERGES {
         if !merges.iter().any(|(f, _)| f == from) {
             merges.push((from.into(), to.into()));
         }
     }
+
     let mut sections: Vec<OutputSection> = Vec::new();
-    let mut index: FxHashMap<String, usize> = FxHashMap::default();
-    // Cache: input section name (e.g. `.text$mn`) -> output section index. Many
-    // thousands of chunks share a handful of names, so this avoids recomputing
-    // the merge rules and allocating a `String` per chunk.
-    let mut by_input_name: FxHashMap<&'static str, usize> = FxHashMap::default();
+    // OR of the characteristics of each section's chunks.
     let mut or_chars: Vec<u32> = Vec::new();
-    for (ci, c) in chunks.iter_enumerated() {
-        if let Some(&si) = by_input_name.get(c.name) {
+    {
+        let mut index: FxHashMap<String, usize> = FxHashMap::default();
+        // Cache: input section name (e.g. `.text$mn`) -> output section index. Many
+        // thousands of chunks share a handful of names, so this avoids recomputing
+        // the merge rules and allocating a `String` per chunk.
+        let mut by_input_name: FxHashMap<&'static str, usize> = FxHashMap::default();
+        for (ci, c) in chunks.iter_enumerated() {
+            if let Some(&si) = by_input_name.get(c.name) {
+                sections[si].chunks.push(ci);
+                or_chars[si] |= c.characteristics;
+                continue;
+            }
+            let name = output_section_name(c.name, &merges);
+            let si = *index.entry(name.to_string()).or_insert_with(|| {
+                sections.push(OutputSection {
+                    name: name.to_string(),
+                    characteristics: 0,
+                    chunks: Vec::new(),
+                    rva: 0,
+                    virtual_size: 0,
+                    file_off: 0,
+                    raw_size: 0,
+                    synthetic_data: None,
+                });
+                or_chars.push(0);
+                // Just pushed, so len >= 1: `wrapping_sub` never wraps.
+                sections.len().wrapping_sub(1)
+            });
+            by_input_name.insert(c.name, si);
             sections[si].chunks.push(ci);
             or_chars[si] |= c.characteristics;
-            continue;
         }
-        let name = output_section_name(c.name, &merges);
-        let si = *index.entry(name.to_string()).or_insert_with(|| {
-            sections.push(OutputSection {
-                name: name.to_string(),
-                characteristics: 0,
-                chunks: Vec::new(),
-                rva: 0,
-                virtual_size: 0,
-                file_off: 0,
-                raw_size: 0,
-                synthetic_data: None,
-            });
-            or_chars.push(0);
-            // Just pushed, so len >= 1: `wrapping_sub` never wraps.
-            sections.len().wrapping_sub(1)
-        });
-        by_input_name.insert(c.name, si);
-        sections[si].chunks.push(ci);
-        or_chars[si] |= c.characteristics;
     }
     for (s, &c) in sections.iter_mut().zip(&or_chars) {
         s.characteristics = output_characteristics(&s.name, c);
     }
-    // 3. Sort: initialized before uninitialized, then by full input section name.
+
+    // Initialized before uninitialized, then by full input section name.
     // Stable sort keeps command-line order for equal names. Sections sort in parallel.
     sections.par_iter_mut().for_each(|s| {
         s.chunks.sort_by_key(|&ci| {
@@ -299,15 +379,30 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
     // Drop empty sections, then order sections like link.exe.
     sections.retain(|s| s.chunks.iter().any(|&ci| chunks[ci].size > 0));
     sections.sort_by_key(|s| section_rank(&s.name, s.characteristics)); // stable
+    sections
+}
 
-    // 3. Assign addresses. Reserve one extra header slot for `.reloc`.
+/// Where the image ends, after [`assign_addresses`].
+struct Extent {
+    headers_size: u32,
+    image_size: u32,
+    file_size: u32,
+}
+
+/// Gives each section and chunk its RVA and file offset. `pad` is
+/// `/FUNCTIONPADMIN`. Reserves one extra section header slot for `.reloc`,
+/// which is added after layout.
+fn assign_addresses(
+    sections: &mut [OutputSection],
+    chunks: &mut IndexVec<ChunkId, Chunk>,
+    pad: u32,
+) -> Result<Extent> {
     // `saturating`: a section count near u32::MAX is impossible (each needs a
     // distinct name), and saturating just yields a huge size that fails `align_u32`.
     let headers_size = headers_size((sections.len() as u32).saturating_add(1));
     let mut rva = align_u32(headers_size, SECTION_ALIGN)?;
     let mut file_off = headers_size;
-    let pad = lk.config.function_pad_min;
-    for s in &mut sections {
+    for s in sections {
         s.rva = rva;
         s.file_off = file_off;
         let mut off = 0u32;
@@ -338,36 +433,9 @@ pub fn layout<A: Arch>(lk: &mut Linker, referenced: &IndexVec<SymId, bool>) -> R
         rva = align_u32(add_u32(rva, off)?, SECTION_ALIGN)?;
         file_off = add_u32(file_off, s.raw_size)?;
     }
-
-    let image_base = lk.config.image_base.unwrap_or(if lk.config.dll {
-        0x1_8000_0000
-    } else {
-        0x1_4000_0000
-    });
-    Ok(Layout {
-        chunks,
-        sections,
-        imports,
-        idata_chunk,
-        thunks_chunk,
-        delay_chunks,
-        exports,
-        edata_chunk,
-        resources,
-        debug_dir,
-        debug_chunk,
-        guard,
-        timestamp: if lk.config.brepro {
-            0
-        } else {
-            // Seconds since 1970 as u32 (overflows in 2106).
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as u32)
-        },
+    Ok(Extent {
         headers_size,
         image_size: rva,
         file_size: file_off,
-        image_base,
     })
 }
